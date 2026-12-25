@@ -27,6 +27,12 @@ const hemiLight=new THREE.HemisphereLight(0xd9efff,0x586344,1.8);scene.add(hemiL
 const sun=new THREE.DirectionalLight(0xfff1d2,1.65);sun.position.set(-35,65,25);sun.castShadow=false;sun.shadow.mapSize.set(512,512);sun.shadow.camera.left=-42;sun.shadow.camera.right=42;sun.shadow.camera.top=42;sun.shadow.camera.bottom=-42;sun.shadow.bias=-0.00035;scene.add(sun);
 const playerLight=new THREE.PointLight(0xffb55a,0,14,1.7);scene.add(playerLight);
 let playerLightOn=false;
+const LIGHT_R=12,LIGHT_DIM=LIGHT_R*2+1,LIGHT_ATLAS_SIZE=LIGHT_DIM*5;
+const lightAtlasData=new Uint8Array(LIGHT_ATLAS_SIZE*LIGHT_ATLAS_SIZE*4);
+const lightTex=new THREE.DataTexture(lightAtlasData,LIGHT_ATLAS_SIZE,LIGHT_ATLAS_SIZE,THREE.RGBAFormat,THREE.UnsignedByteType);
+lightTex.magFilter=THREE.NearestFilter;lightTex.minFilter=THREE.NearestFilter;
+lightTex.wrapS=THREE.ClampToEdgeWrapping;lightTex.wrapT=THREE.ClampToEdgeWrapping;
+lightTex.generateMipmaps=false;lightTex.flipY=false;lightTex.needsUpdate=true;
 const miningUniforms={
  uMiningActive:{value:0},
  uPlayerWorld:{value:new THREE.Vector3(0,0,0)},
@@ -41,7 +47,10 @@ const miningUniforms={
  uSunDir:{value:new THREE.Vector3(-35,65,25).normalize()},
  uOutlineColor:{value:new THREE.Color(0x101510)},
  uPlayerLightPos:{value:new THREE.Vector3(0,0,0)},
- uPlayerLightIntensity:{value:0}
+ uPlayerLightIntensity:{value:0},
+ uLightTex:{value:lightTex},
+ uLightOrigin:{value:new THREE.Vector3(0,0,0)},
+ uLightReady:{value:0}
 };
 let miningMode=false;
 const camHorizVec=new THREE.Vector2();
@@ -82,7 +91,25 @@ bool isOutsideCaveSlice(vec3 wp) {
  return false;
 }
 `;
+const lightAtlasHelpers=`
+uniform sampler2D uLightTex;
+uniform vec3 uLightOrigin;
+uniform float uLightReady;
+
+vec2 sampleLightAtlas(vec3 samplePos) {
+ if (uLightReady < 0.5) return vec2(0.0);
+ vec3 local = floor(samplePos - uLightOrigin) + 12.0;
+ if (local.x < 0.0 || local.x > 24.0 || local.y < 0.0 || local.y > 24.0 || local.z < 0.0 || local.z > 24.0) {
+  return vec2(0.0);
+ }
+ float sy = floor(local.y / 5.0);
+ float sx = local.y - sy * 5.0;
+ vec2 uv = (vec2(sx * 25.0 + local.x, sy * 25.0 + local.z) + 0.5) / 125.0;
+ return texture2D(uLightTex, uv).rg;
+}
+`;
 const terrainLightingHelpers=`
+${lightAtlasHelpers}
 uniform vec3 uHemiSky;
 uniform vec3 uHemiGround;
 uniform vec3 uSunColor;
@@ -98,14 +125,18 @@ float computePlayerLightFactor(vec3 worldPos, vec3 n) {
  if (uPlayerLightIntensity <= 0.001) return 0.0;
  vec3 toLight = uPlayerLightPos - worldPos;
  float distSq = dot(toLight, toLight);
- if (distSq > 169.0) return 0.0;
+ if (distSq > 144.0) return 0.0;
+ vec2 vis = sampleLightAtlas(worldPos + n * 0.14);
+ float directVis = vis.r;
+ float bounceVis = vis.g;
+ if (directVis <= 0.001 && bounceVis <= 0.001) return 0.0;
  float dist = sqrt(max(distSq, 0.0001));
  vec3 lDir = toLight / dist;
- float atten = uPlayerLightIntensity / (1.0 + distSq * 0.18);
- float rangeFade = clamp(1.0 - dist / 13.0, 0.0, 1.0);
+ float atten = uPlayerLightIntensity / (1.0 + distSq * 0.16);
+ float rangeFade = clamp(1.0 - dist / 12.0, 0.0, 1.0);
  rangeFade *= rangeFade;
  float lambert = max(dot(n, lDir), 0.22);
- return atten * rangeFade * lambert * 2.4;
+ return (directVis * lambert * 2.25 + bounceVis * 0.72) * atten * rangeFade;
 }
 
 vec3 computeVoxelLight(vec3 baseCol, vec3 worldNormal, vec3 worldPos, float skyLight) {
@@ -160,6 +191,7 @@ void main() {
 `,
  fragmentShader:`
 ${caveCutHelpers}
+${lightAtlasHelpers}
 uniform vec3 uOutlineColor;
 uniform vec3 uPlayerLightPos;
 uniform float uPlayerLightIntensity;
@@ -172,10 +204,14 @@ void main() {
  float lightAmt = vSkyLight;
  if (uPlayerLightIntensity > 0.001) {
   float distSq = dot(uPlayerLightPos - vWorldPos, uPlayerLightPos - vWorldPos);
-  if (distSq < 169.0) {
-   float dist = sqrt(max(distSq, 0.0001));
-   float fade = clamp(1.0 - dist / 13.0, 0.0, 1.0);
-   lightAmt += uPlayerLightIntensity * fade * fade / (1.0 + distSq * 0.18);
+  if (distSq < 144.0) {
+   vec2 vis = sampleLightAtlas(vWorldPos + vec3(0.0, 0.12, 0.0));
+   float occ = max(vis.r, vis.g * 0.55);
+   if (occ > 0.001) {
+    float dist = sqrt(max(distSq, 0.0001));
+    float fade = clamp(1.0 - dist / 12.0, 0.0, 1.0);
+    lightAmt += occ * uPlayerLightIntensity * fade * fade / (1.0 + distSq * 0.16);
+   }
   }
  }
  gl_FragColor = vec4(uOutlineColor * clamp(lightAmt, 0.0, 1.0), 1.0);
@@ -215,9 +251,10 @@ loadPlayerModel().then(model=>{
 });
 const stats=document.querySelector('#stats'),msg=document.querySelector('#msg');
 function key(x,y,z){return x+','+y+','+z}
+let worldEditVersion=0;
 function setBlockEdit(x,y,z,value){
  const k=key(x,y,z),chunk=chunkId(x,z),column=x+','+z;
- edits.set(k,value);
+ edits.set(k,value);worldEditVersion++;
  let chunkKeys=editsByChunk.get(chunk);if(!chunkKeys){chunkKeys=new Set();editsByChunk.set(chunk,chunkKeys)}chunkKeys.add(k);
  let columnKeys=editsByColumn.get(column);if(!columnKeys){columnKeys=new Set();editsByColumn.set(column,columnKeys)}columnKeys.add(k);
 }
@@ -673,7 +710,7 @@ function createTerrainWorker(){
   geometry.setAttribute('position',new THREE.BufferAttribute(data.positions,3));
   geometry.setAttribute('normal',new THREE.BufferAttribute(data.normals,3));
   geometry.setAttribute('color',new THREE.BufferAttribute(data.colors,3));
-  const skyArr=new Float32Array(data.positions.length/3);skyArr.fill(1);
+  const skyArr=data.skyLights||new Float32Array(data.positions.length/3).fill(1);
   geometry.setAttribute('aSkyLight',new THREE.BufferAttribute(skyArr,1));
   geometry.setIndex(new THREE.BufferAttribute(data.indices,1));
   geometry.computeBoundingSphere();geometry.computeBoundingBox();
@@ -686,7 +723,7 @@ function createTerrainWorker(){
     for(let j=0;j<12;j+=3)ep.push(data.edgePositions[i+j],data.edgePositions[i+j+1],data.edgePositions[i+j+2]);
     ei.push(base,base+1,base+2,base,base+2,base+3);
    }
-   const edgeSky=new Float32Array(ep.length/3);edgeSky.fill(1);
+   const edgeSky=data.edgeSkyLights&&data.edgeSkyLights.length===ep.length/3?data.edgeSkyLights:new Float32Array(ep.length/3).fill(1);
    const eg=new THREE.BufferGeometry();
    eg.setAttribute('position',new THREE.Float32BufferAttribute(ep,3));
    eg.setAttribute('aSkyLight',new THREE.BufferAttribute(edgeSky,1));
@@ -735,8 +772,8 @@ function processChunkQueue(){
  // Keep the worker fed when a wide FOV exposes many new chunks at once.
  // The worker performs mesh generation off the render thread; bounded
  // in-flight work prevents an unbounded queue on lower-memory devices.
- const maxDispatch=terrainWorkers.length?4:1;
- const maxInFlight=terrainWorkers.length?Math.min(8,terrainWorkers.length*3):0;
+ const maxDispatch=terrainWorkers.length?Math.max(1,Math.min(Number(settings.chunkSpeed)||4,8)):1;
+ const maxInFlight=terrainWorkers.length?Math.min(12,terrainWorkers.length*4):0;
  let dispatched=0;
  while(chunkQueue.length&&dispatched<maxDispatch&&(!terrainWorkers.length||workerQueued.size<maxInFlight)){
   let q;
@@ -960,10 +997,13 @@ const particleMaterials={
 };
 const particleGroup=new THREE.Group();
 worldRoot.add(particleGroup);
+const particlePool=[];
 function spawnBreakParticles(bx,by,bz,type){
  const pMat=particleMaterials[type]||particleMaterials.stone;
  for(let i=0;i<10;i++){
-  const mesh=new THREE.Mesh(particleGeometry,pMat);
+  const mesh=particlePool.pop()||new THREE.Mesh(particleGeometry,pMat);
+  mesh.material=pMat;
+  mesh.scale.setScalar(1);
   mesh.position.set(bx+.2+Math.random()*.6,by+.2+Math.random()*.6,bz+.2+Math.random()*.6);
   mesh.renderOrder=4;
   particleGroup.add(mesh);
@@ -985,6 +1025,7 @@ function updateBreakParticles(dt){
   p.life-=dt;
   if(p.life<=0){
    particleGroup.remove(p.mesh);
+   if(particlePool.length<120)particlePool.push(p.mesh);
    breakParticles.splice(i,1);
    continue;
   }
@@ -1034,28 +1075,144 @@ function worldSkyLightAt(x,y,z){
  }
  return 0;
 }
-let smoothPlayerSky=1;
+let smoothPlayerSky=1,cachedSkyKey='',cachedSkyTarget=1,lastShadowOpacity=-1;
+let lightingWorker=null,lightJobSeq=0,lightLastKey='',lightLastOriginX=0,lightLastOriginY=0,lightLastOriginZ=0;
+function applyLightAtlasResult(ox,oy,oz,atlas){
+ lightTex.image.data=atlas;
+ lightTex.needsUpdate=true;
+ miningUniforms.uLightOrigin.value.set(ox,oy,oz);
+ miningUniforms.uLightReady.value=1;
+}
+function computeLightAtlasSync(ox,oy,oz){
+ const cellCount=LIGHT_DIM*LIGHT_DIM*LIGHT_DIM;
+ const solid=new Uint8Array(cellCount);
+ const distMap=new Int8Array(cellCount);distMap.fill(-1);
+ for(let lx=0;lx<LIGHT_DIM;lx++){
+  const wx=ox+lx-LIGHT_R;
+  for(let ly=0;ly<LIGHT_DIM;ly++){
+   const wy=oy+ly-LIGHT_R,base=(lx*LIGHT_DIM+ly)*LIGHT_DIM;
+   for(let lz=0;lz<LIGHT_DIM;lz++){if(block(wx,wy,oz+lz-LIGHT_R)!==null)solid[base+lz]=1}
+  }
+ }
+ const strideX=LIGHT_DIM*LIGHT_DIM,strideY=LIGHT_DIM,maxAirSteps=LIGHT_R+2;
+ const queue=new Int32Array(cellCount);let qHead=0,qTail=0;
+ const startIdx=(LIGHT_R*LIGHT_DIM+LIGHT_R)*LIGHT_DIM+LIGHT_R;
+ if(!solid[startIdx]){distMap[startIdx]=0;queue[qTail++]=startIdx}
+ while(qHead<qTail){
+  const idx=queue[qHead++],d=distMap[idx];if(d>=maxAirSteps)continue;
+  const nd=d+1,lx=Math.floor(idx/strideX),rem=idx-lx*strideX,ly=Math.floor(rem/strideY),lz=rem-ly*strideY;
+  if(lx+1<LIGHT_DIM){const ni=idx+strideX;if(!solid[ni]&&distMap[ni]===-1){distMap[ni]=nd;queue[qTail++]=ni}}
+  if(lx-1>=0){const ni=idx-strideX;if(!solid[ni]&&distMap[ni]===-1){distMap[ni]=nd;queue[qTail++]=ni}}
+  if(ly+1<LIGHT_DIM){const ni=idx+strideY;if(!solid[ni]&&distMap[ni]===-1){distMap[ni]=nd;queue[qTail++]=ni}}
+  if(ly-1>=0){const ni=idx-strideY;if(!solid[ni]&&distMap[ni]===-1){distMap[ni]=nd;queue[qTail++]=ni}}
+  if(lz+1<LIGHT_DIM){const ni=idx+1;if(!solid[ni]&&distMap[ni]===-1){distMap[ni]=nd;queue[qTail++]=ni}}
+  if(lz-1>=0){const ni=idx-1;if(!solid[ni]&&distMap[ni]===-1){distMap[ni]=nd;queue[qTail++]=ni}}
+ }
+ const hasLOS=(tx,ty,tz)=>{
+  const dx=tx-LIGHT_R,dy=ty-LIGHT_R,dz=tz-LIGHT_R;
+  let ix=LIGHT_R,iy=LIGHT_R,iz=LIGHT_R;
+  const sx=dx>0?1:dx<0?-1:0,sy=dy>0?1:dy<0?-1:0,sz=dz>0?1:dz<0?-1:0;
+  const ddx=sx?Math.abs(1/dx):1e9,ddy=sy?Math.abs(1/dy):1e9,ddz=sz?Math.abs(1/dz):1e9;
+  let mx=sx?.5*ddx:1e9,my=sy?.5*ddy:1e9,mz=sz?.5*ddz:1e9;
+  for(let s=0;s<48;s++){
+   if(ix===tx&&iy===ty&&iz===tz)return true;
+   if(mx<my){if(mx<mz){ix+=sx;mx+=ddx}else{iz+=sz;mz+=ddz}}
+   else if(my<mz){iy+=sy;my+=ddy}else{iz+=sz;mz+=ddz}
+   if(ix===tx&&iy===ty&&iz===tz)return true;
+   if(ix<0||ix>=LIGHT_DIM||iy<0||iy>=LIGHT_DIM||iz<0||iz>=LIGHT_DIM)return false;
+   if(solid[(ix*LIGHT_DIM+iy)*LIGHT_DIM+iz])return false;
+  }
+  return true;
+ };
+ const atlas=new Uint8Array(LIGHT_ATLAS_SIZE*LIGHT_ATLAS_SIZE*4);
+ for(let i=0;i<qTail;i++){
+  const idx=queue[i],airDist=distMap[idx];
+  const lx=Math.floor(idx/strideX),rem=idx-lx*strideX,ly=Math.floor(rem/strideY),lz=rem-ly*strideY;
+  if((lx-LIGHT_R)**2+(ly-LIGHT_R)**2+(lz-LIGHT_R)**2>LIGHT_R*LIGHT_R)continue;
+  const bounce=Math.max(0,1-airDist/(maxAirSteps+.5));
+  const sx=ly%5,sy=Math.floor(ly/5),outIdx=((sy*LIGHT_DIM+lz)*LIGHT_ATLAS_SIZE+sx*LIGHT_DIM+lx)*4;
+  atlas[outIdx]=hasLOS(lx,ly,lz)?255:0;
+  atlas[outIdx+1]=Math.round(bounce*bounce*255);
+  atlas[outIdx+3]=255;
+ }
+ applyLightAtlasResult(ox,oy,oz,atlas);
+}
+try{
+ lightingWorker=new Worker(new URL('./js/lighting-worker.js',import.meta.url),{type:'module'});
+ lightingWorker.onmessage=({data})=>{
+  if(!data||data.jobId<lightJobSeq-1)return;
+  if(data.error){computeLightAtlasSync(lightLastOriginX,lightLastOriginY,lightLastOriginZ);return}
+  applyLightAtlasResult(data.ox,data.oy,data.oz,data.atlas);
+ };
+ lightingWorker.onerror=()=>{
+  if(lightingWorker){lightingWorker.terminate();lightingWorker=null}
+  if(playerLightOn)computeLightAtlasSync(lightLastOriginX,lightLastOriginY,lightLastOriginZ);
+ };
+}catch{lightingWorker=null}
+function gatherLocalEdits(ox,oy,oz){
+ const minX=ox-LIGHT_R,maxX=ox+LIGHT_R,minY=oy-LIGHT_R,maxY=oy+LIGHT_R,minZ=oz-LIGHT_R,maxZ=oz+LIGHT_R;
+ const minCX=Math.floor(minX/CH),maxCX=Math.floor(maxX/CH),minCZ=Math.floor(minZ/CH),maxCZ=Math.floor(maxZ/CH);
+ const buf=[];
+ for(let cx=minCX;cx<=maxCX;cx++)for(let cz=minCZ;cz<=maxCZ;cz++){
+  const set=editsByChunk.get(cx+','+cz);if(!set)continue;
+  for(const k of set){
+   const parts=k.split(',');
+   const x=Number(parts[0]),y=Number(parts[1]),z=Number(parts[2]);
+   if(x>=minX&&x<=maxX&&y>=minY&&y<=maxY&&z>=minZ&&z<=maxZ){
+    buf.push(x,y,z,edits.get(k)!==null?1:0);
+   }
+  }
+ }
+ return buf.length?new Int32Array(buf):null;
+}
+function requestPlayerLightVolume(ox,oy,oz){
+ lightLastOriginX=ox;lightLastOriginY=oy;lightLastOriginZ=oz;
+ if(lightingWorker){
+  const localEdits=gatherLocalEdits(ox,oy,oz);
+  const transfer=localEdits?[localEdits.buffer]:[];
+  lightingWorker.postMessage({jobId:++lightJobSeq,ox,oy,oz,localEdits},transfer);
+ }else{
+  computeLightAtlasSync(ox,oy,oz);
+ }
+}
 function updateLightingSystem(dt,nowSec){
- const targetSky=worldSkyLightAt(Math.floor(player.x),Math.floor(player.y),Math.floor(player.z));
- smoothPlayerSky+=(targetSky-smoothPlayerSky)*(1-Math.exp(-8*Math.min(dt,.05)));
+ const pbx=Math.floor(player.x),pby=Math.floor(player.y),pbz=Math.floor(player.z);
+ const skyKey=pbx+','+pby+','+pbz+':'+worldEditVersion;
+ if(skyKey!==cachedSkyKey){
+  cachedSkyKey=skyKey;
+  cachedSkyTarget=worldSkyLightAt(pbx,pby,pbz);
+ }
+ smoothPlayerSky+=(cachedSkyTarget-smoothPlayerSky)*(1-Math.exp(-8*Math.min(dt,.05)));
  hemiLight.intensity=1.8*smoothPlayerSky;
  sun.intensity=1.65*smoothPlayerSky;
+ let nextShadowOpacity=.34*smoothPlayerSky;
  if(playerLightOn){
+  let ox=pbx,oy=Math.floor(player.y+.1),oz=pbz;
+  if(block(ox,oy,oz)!==null)oy=Math.floor(player.y-.5);
+  const lKey=ox+','+oy+','+oz+':'+worldEditVersion;
+  if(lKey!==lightLastKey){
+   lightLastKey=lKey;
+   requestPlayerLightVolume(ox,oy,oz);
+  }
   const flicker=.95+.05*Math.sin(nowSec*7.5);
-  const lx=player.x,ly=player.y+.35,lz=player.z;
+  const lx=player.x,ly=player.y+.25,lz=player.z;
   miningUniforms.uPlayerLightPos.value.set(lx,ly,lz);
   miningUniforms.uPlayerLightIntensity.value=1.35*flicker;
   playerLight.position.set(lx,ly+.2,lz);
   playerLight.intensity=2.8*flicker;
-  shadow.material.opacity=.34;
+  nextShadowOpacity=.34;
  }else{
   miningUniforms.uPlayerLightIntensity.value=0;
   playerLight.intensity=0;
-  shadow.material.opacity=.34*smoothPlayerSky;
+ }
+ if(Math.abs(nextShadowOpacity-lastShadowOpacity)>.003){
+  lastShadowOpacity=nextShadowOpacity;
+  shadow.material.opacity=nextShadowOpacity;
  }
 }
 function togglePlayerLight(){
  playerLightOn=!playerLightOn;
+ if(playerLightOn)lightLastKey='';
 }
 function blockOverlapsPlayer(x,y,z){
  const r=.16,bodyBottom=player.y-1.25,bodyTop=player.y+.25;
@@ -1142,10 +1299,28 @@ document.getElementById('miningRadius').addEventListener('input',e=>{settings.mi
 document.getElementById('miningHeight').addEventListener('input',e=>{settings.miningHeight=Number(e.target.value);document.getElementById('miningHeightVal').value=settings.miningHeight+' blocks';miningUniforms.uCaveHeight.value=settings.miningHeight});
 document.getElementById('cursorSize').addEventListener('input',e=>{const size=Number(e.target.value);document.documentElement.style.setProperty('--cursor-size',size+'px');document.getElementById('cursorSizeVal').value=size+' px'});document.documentElement.style.setProperty('--cursor-size',document.getElementById('cursorSize').value+'px');document.getElementById('outlineWidth').addEventListener('input',e=>{settings.outlineWidth=Number(e.target.value);document.getElementById('outlineWidthVal').value=settings.outlineWidth.toFixed(3)});document.getElementById('selectionWidth').addEventListener('input',e=>{settings.selectionWidth=Number(e.target.value);document.getElementById('selectionWidthVal').value=settings.selectionWidth.toFixed(3);updateSelectionThickness()});document.getElementById('outlineWidth').addEventListener('change',rebuildLoadedChunks);bindRange('cameraFov','cameraFov','cameraFovVal','°');bindRange('arrowTurn','arrowTurn','arrowTurnVal','×');bindRange('speed','speed','speedVal');bindRange('chunkSpeed','chunkSpeed','chunkSpeedVal','');document.getElementById('resolution').value=String(settings.resolution);document.getElementById('resolutionVal').value=settings.resolution+'%';bindRange('resolution','resolution','resolutionVal','%');
 document.addEventListener('keyup',e=>keys[e.code]=false);
+const crossEl=document.getElementById('cross');
+let cursorClientX=innerWidth/2,cursorClientY=innerHeight/2,cursorContrastDirty=true,lastCursorContrastAt=0;
+const cursorPixel=new Uint8Array(4),cursorDrawingSize=new THREE.Vector2();
+function updateCursorContrast(now){
+ if(!gameStarted||settingsOpen||!crossEl)return;
+ if(!cursorContrastDirty&&now-lastCursorContrastAt<80)return;
+ lastCursorContrastAt=now;cursorContrastDirty=false;
+ renderer.getDrawingBufferSize(cursorDrawingSize);
+ if(cursorDrawingSize.x<1||cursorDrawingSize.y<1)return;
+ const gl=renderer.getContext();
+ const gx=Math.max(0,Math.min(cursorDrawingSize.x-1,Math.round(cursorClientX/Math.max(innerWidth,1)*cursorDrawingSize.x)));
+ const gy=Math.max(0,Math.min(cursorDrawingSize.y-1,Math.round((1-cursorClientY/Math.max(innerHeight,1))*cursorDrawingSize.y)));
+ gl.readPixels(gx,gy,1,1,gl.RGBA,gl.UNSIGNED_BYTE,cursorPixel);
+ const a=cursorPixel[3];
+ const lum=.2126*cursorPixel[0]+.7152*cursorPixel[1]+.0722*cursorPixel[2];
+ crossEl.classList.toggle('on-dark',a>25&&lum<52);
+}
 renderer.domElement.addEventListener('pointerdown',e=>{
  if(settingsOpen||!gameStarted)return;
  updateMouseNDC(e);
- const cross=document.querySelector("#cross");cross.style.left=e.clientX+"px";cross.style.top=e.clientY+"px";
+ cursorClientX=e.clientX;cursorClientY=e.clientY;cursorContrastDirty=true;
+ crossEl.style.left=e.clientX+"px";crossEl.style.top=e.clientY+"px";
  if(e.pointerType==="mouse"){
   e.preventDefault();
   if(e.button===0){isMiningHeld=true;edit(false);nextHoldMineAt=performance.now()+260}
@@ -1156,7 +1331,9 @@ renderer.domElement.addEventListener('pointerdown',e=>{
  renderer.domElement.setPointerCapture(e.pointerId);
 });
 renderer.domElement.addEventListener('pointermove',e=>{
- updateMouseNDC(e);const cross=document.querySelector('#cross');cross.style.left=e.clientX+'px';cross.style.top=e.clientY+'px';
+ updateMouseNDC(e);
+ cursorClientX=e.clientX;cursorClientY=e.clientY;cursorContrastDirty=true;
+ crossEl.style.left=e.clientX+'px';crossEl.style.top=e.clientY+'px';
 });
 renderer.domElement.addEventListener('pointerup',e=>{
  updateMouseNDC(e);if(e.button===0)isMiningHeld=false;if(!dragging)return;dragging=false;
@@ -1245,5 +1422,5 @@ let last=performance.now(),lastRenderedFrame=0,fpsStart=last,fpsFrames=0,fps=0,l
  const pct=Math.floor(ready/total*100);
  loadStatus.textContent='Loading world… '+pct+'% ('+ready+'/'+total+' chunks)';
  if(ready===total){gameReady=true;loadStatus.textContent='World ready';playButton.disabled=false;playButton.textContent='PLAY GAME'}
-}processOutlineRebuildQueue();if(gameStarted)updateSelection(now);fpsFrames++;if(now-fpsStart>=500){fps=Math.round(fpsFrames*1000/(now-fpsStart));fpsFrames=0;fpsStart=now;}if(now-lastStatsUpdate>=100){lastStatsUpdate=now;stats.textContent='XYZ '+player.x.toFixed(1)+' / '+player.y.toFixed(1)+' / '+player.z.toFixed(1)+' · FPS '+fps}renderer.render(scene,camera);requestAnimationFrame(frame)}player.y=groundTopAt(0,0)+PLAYER_BOTTOM;updateCamera();updateChunks();requestAnimationFrame(frame);
+}processOutlineRebuildQueue();if(gameStarted)updateSelection(now);fpsFrames++;if(now-fpsStart>=500){fps=Math.round(fpsFrames*1000/(now-fpsStart));fpsFrames=0;fpsStart=now;}if(now-lastStatsUpdate>=100){lastStatsUpdate=now;stats.textContent='XYZ '+player.x.toFixed(1)+' / '+player.y.toFixed(1)+' / '+player.z.toFixed(1)+' · FPS '+fps}renderer.render(scene,camera);updateCursorContrast(now);requestAnimationFrame(frame)}player.y=groundTopAt(0,0)+PLAYER_BOTTOM;updateCamera();updateChunks();requestAnimationFrame(frame);
 addEventListener('resize',()=>{applyFov();applyResolution()});

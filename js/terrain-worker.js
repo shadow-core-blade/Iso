@@ -70,15 +70,23 @@ self.onmessage=({data})=>{
    if(h>south)addEdge(wx,wz+1,wx+1,wz+1,y);
    if(h>north)addEdge(wx,wz,wx+1,wz,y);
   }
+  const posArr=new Float32Array(positions);
+  const skyArr=new Float32Array(posArr.length/3);
+  skyArr.fill(1);
+  const edgeArr=new Float32Array(edgePositions);
+  const edgeSkyArr=new Float32Array(edgeArr.length/3);
+  edgeSkyArr.fill(1);
   const result={
    id,cx,cz,
-   positions:new Float32Array(positions),
+   positions:posArr,
    normals:new Float32Array(normals),
    colors:new Float32Array(cols),
+   skyLights:skyArr,
    indices:new Uint32Array(indices),
-   edgePositions:new Float32Array(edgePositions)
+   edgePositions:edgeArr,
+   edgeSkyLights:edgeSkyArr
   };
-  self.postMessage(result,[result.positions.buffer,result.normals.buffer,result.colors.buffer,result.indices.buffer,result.edgePositions.buffer]);
+  self.postMessage(result,[result.positions.buffer,result.normals.buffer,result.colors.buffer,result.skyLights.buffer,result.indices.buffer,result.edgePositions.buffer,result.edgeSkyLights.buffer]);
  }catch(error){
   self.postMessage({id,cx,cz,error:String(error&&error.message||error)});
  }
