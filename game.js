@@ -1,0 +1,1102 @@
+import * as THREE from 'three';
+import {settings} from './js/settings.js';
+import {hash,smooth,noise,height,biome} from './js/terrain.js';
+import {loadPlayerModel} from './js/player-model.js';
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x26292e);scene.fog=null;
+// Keep gameplay coordinates unchanged while rendering every world unit at half size.
+const worldRoot=new THREE.Group();worldRoot.scale.setScalar(1);scene.add(worldRoot);
+// Keep terrain inside the camera depth range while the player flies high.
+const isoCamera=new THREE.OrthographicCamera(-18*innerWidth/innerHeight,18*innerWidth/innerHeight,18,-18,.1,2000);
+const camera=isoCamera;
+let cameraYaw=Math.PI/4,cameraPitch=.82,cameraTargetYaw=cameraYaw,cameraTargetPitch=cameraPitch,cameraDistance=12,dragging=false,dragMoved=false;
+const renderer=new THREE.WebGLRenderer({antialias:false,powerPreference:'high-performance'});
+let resolutionPercent=100;let renderScale=Math.max(.1,Math.min(2,devicePixelRatio));settings.resolution=100;renderer.setPixelRatio(Math.max(.1,Math.min(2,devicePixelRatio)));renderer.setSize(innerWidth,innerHeight);renderer.outputColorSpace=THREE.SRGBColorSpace;renderer.shadowMap.enabled=false;isoCamera.zoom=1;isoCamera.updateProjectionMatrix();document.body.appendChild(renderer.domElement);
+scene.add(new THREE.HemisphereLight(0xd9efff,0x586344,1.8));const sun=new THREE.DirectionalLight(0xfff1d2,1.65);sun.position.set(-35,65,25);sun.castShadow=false;sun.shadow.mapSize.set(512,512);sun.shadow.camera.left=-42;sun.shadow.camera.right=42;sun.shadow.camera.top=42;sun.shadow.camera.bottom=-42;sun.shadow.bias=-0.00035;scene.add(sun);
+const miningLight=new THREE.PointLight(0xffe8c2,0,16,1.5);scene.add(miningLight);
+const miningUniforms={
+ uMiningActive:{value:0},
+ uPlayerWorld:{value:new THREE.Vector3(0,0,0)},
+ uFeetY:{value:0},
+ uCamHoriz:{value:new THREE.Vector2(-Math.SQRT1_2,-Math.SQRT1_2)},
+ uCaveRadius:{value:settings.miningRadius??8},
+ uCaveHeight:{value:settings.miningHeight??4},
+ uCaveDepth:{value:10},
+ uHemiSky:{value:new THREE.Color(0xd9efff).multiplyScalar(1.8/Math.PI)},
+ uHemiGround:{value:new THREE.Color(0x586344).multiplyScalar(1.8/Math.PI)},
+ uSunColor:{value:new THREE.Color(0xfff1d2).multiplyScalar(1.65/Math.PI)},
+ uSunDir:{value:new THREE.Vector3(-35,65,25).normalize()},
+ uOutlineColor:{value:new THREE.Color(0x101510)}
+};
+let miningMode=false;
+const camHorizVec=new THREE.Vector2();
+const terrainVertexShader=`
+varying vec3 vColor;
+varying vec3 vNormalDir;
+varying vec3 vWorldPos;
+void main() {
+ vColor = color;
+ vNormalDir = normalize(mat3(modelMatrix) * normal);
+ vec4 worldPosition = modelMatrix * vec4(position, 1.0);
+ vWorldPos = worldPosition.xyz;
+ gl_Position = projectionMatrix * viewMatrix * worldPosition;
+}
+`;
+const caveCutHelpers=`
+uniform float uMiningActive;
+uniform vec3 uPlayerWorld;
+uniform float uFeetY;
+uniform vec2 uCamHoriz;
+uniform float uCaveRadius;
+uniform float uCaveHeight;
+uniform float uCaveDepth;
+
+bool isOutsideCaveSlice(vec3 wp) {
+ if (uMiningActive < 0.5) return false;
+ vec2 deltaXZ = wp.xz - uPlayerWorld.xz;
+ if (abs(deltaXZ.x) > uCaveRadius + 0.002 || abs(deltaXZ.y) > uCaveRadius + 0.002) return true;
+ if (wp.y < uFeetY - uCaveDepth - 0.002 || wp.y > uFeetY + uCaveHeight + 0.002) return true;
+ // Slice away walls and ceiling on the camera side above the player's feet so only the cave interior shows clearly.
+ if (wp.y > uFeetY + 0.05) {
+  float horizFront = dot(deltaXZ, uCamHoriz);
+  if (horizFront < -0.2) return true;
+ }
+ return false;
+}
+`;
+const terrainLightingHelpers=`
+uniform vec3 uHemiSky;
+uniform vec3 uHemiGround;
+uniform vec3 uSunColor;
+uniform vec3 uSunDir;
+varying vec3 vColor;
+varying vec3 vNormalDir;
+varying vec3 vWorldPos;
+
+vec3 computeVoxelLight(vec3 baseCol, vec3 worldNormal, vec3 worldPos, float miningOn) {
+ vec3 n = normalize(worldNormal);
+ if (!gl_FrontFacing) n = -n;
+ float hemiMix = 0.5 * n.y + 0.5;
+ vec3 indirect = mix(uHemiGround, uHemiSky, hemiMix);
+ vec3 direct = uSunColor * max(dot(n, uSunDir), 0.0);
+ float pDist = length(worldPos - uPlayerWorld);
+ vec3 fill = vec3(1.0, 0.91, 0.76) * (0.75 / (1.0 + pDist * pDist * 0.035)) * miningOn;
+ return baseCol * (indirect + direct + fill);
+}
+`;
+const mat=new THREE.ShaderMaterial({
+ vertexColors:true,
+ side:THREE.DoubleSide,
+ transparent:false,
+ depthTest:true,
+ depthWrite:true,
+ vertexShader:terrainVertexShader,
+ fragmentShader:`
+${caveCutHelpers}
+${terrainLightingHelpers}
+void main() {
+ if (isOutsideCaveSlice(vWorldPos)) {
+  discard;
+ }
+ vec3 lit = computeVoxelLight(vColor, vNormalDir, vWorldPos, uMiningActive);
+ gl_FragColor = vec4(lit, 1.0);
+ #include <colorspace_fragment>
+}
+`
+});
+mat.uniforms=miningUniforms;
+
+const terrainOutlineMat=new THREE.ShaderMaterial({
+ side:THREE.DoubleSide,
+ transparent:false,
+ depthTest:true,
+ depthWrite:false,
+ vertexShader:`
+varying vec3 vWorldPos;
+void main() {
+ vec4 worldPosition = modelMatrix * vec4(position, 1.0);
+ vWorldPos = worldPosition.xyz;
+ gl_Position = projectionMatrix * viewMatrix * worldPosition;
+}
+`,
+ fragmentShader:`
+${caveCutHelpers}
+uniform vec3 uOutlineColor;
+varying vec3 vWorldPos;
+void main() {
+ if (isOutsideCaveSlice(vWorldPos)) {
+  discard;
+ }
+ gl_FragColor = vec4(uOutlineColor, 1.0);
+ #include <colorspace_fragment>
+}
+`
+});
+terrainOutlineMat.uniforms=miningUniforms;
+const CH=16,MIN_Y=-64,MAX=128,loaded=new Map(),edits=new Map(),editsByChunk=new Map(),editsByColumn=new Map(),columnEditTops=new Map(),ray=new THREE.Raycaster();ray.far=4;
+// Reuse recently unloaded chunk meshes to avoid regenerating terrain when revisiting it.
+const reusableChunkMeshes=new Map();
+const STREAM_STEP=Math.max(4,Math.floor(settings.streamStep||12));let streamSampleX=0,streamSampleZ=0,streamDirectionX=0,streamDirectionZ=0;
+const ISO_YAW=Math.PI/4;let yaw=ISO_YAW,fly=false,grounded=false,vy=0,selected=null,settingsOpen=false,lastScaleCheck=0;
+
+const CAMERA_DISTANCE_SCALE=8;
+// FOV changes the viewing frustum only; the camera/player distance stays fixed.
+function applyFov(){
+ const halfHeight=18*Math.tan(settings.cameraFov*Math.PI/360)/Math.tan(55*Math.PI/360);
+ const aspect=innerWidth/innerHeight;
+ isoCamera.left=-halfHeight*aspect;isoCamera.right=halfHeight*aspect;isoCamera.top=halfHeight;isoCamera.bottom=-halfHeight;
+ isoCamera.updateProjectionMatrix();
+}
+const player=new THREE.Vector3(0,35,0),keys={};
+const PLAYER_RADIUS=.16,PLAYER_BOTTOM=1.25,PLAYER_TOP=.25;
+const groundProbeOffsets=[[0,0],[-1,-1],[-1,1],[1,-1],[1,1]];
+let groundProbeDirty=true,groundProbeSignature='',cachedGroundTop=MIN_Y;
+const avatar=new THREE.Group();
+const shadow=new THREE.Mesh(new THREE.CircleGeometry(.62,20),new THREE.MeshBasicMaterial({color:0x172316,transparent:true,opacity:.34,depthWrite:false,side:THREE.DoubleSide}));
+shadow.rotation.x=-Math.PI/2;shadow.renderOrder=1;worldRoot.add(shadow);
+let playerModel=null,playerFacingYaw=cameraYaw,playerTargetFacingYaw=cameraYaw,playerMoveSpeed=0;
+worldRoot.add(avatar);
+loadPlayerModel().then(model=>{
+ playerModel=model;
+ avatar.add(model.group);
+}).catch(err=>{
+ console.error('Failed to load player.zip 3D model:',err);
+});
+const stats=document.querySelector('#stats'),msg=document.querySelector('#msg');
+function key(x,y,z){return x+','+y+','+z}
+function setBlockEdit(x,y,z,value){
+ const k=key(x,y,z),chunk=chunkId(x,z),column=x+','+z;
+ edits.set(k,value);
+ let chunkKeys=editsByChunk.get(chunk);if(!chunkKeys){chunkKeys=new Set();editsByChunk.set(chunk,chunkKeys)}chunkKeys.add(k);
+ let columnKeys=editsByColumn.get(column);if(!columnKeys){columnKeys=new Set();editsByColumn.set(column,columnKeys)}columnKeys.add(k);
+}
+function refreshEditedColumnTop(x,z){
+ groundProbeDirty=true;
+ let top=MIN_Y-1;const columnKeys=editsByColumn.get(x+','+z);
+ if(columnKeys)for(const k of columnKeys){const v=edits.get(k);if(!v)continue;const y=Number(k.split(',')[1]);top=Math.max(top,y)}
+ const id=x+','+z;if(top>=MIN_Y)columnEditTops.set(id,top);else columnEditTops.delete(id);
+}
+function block(x,y,z){if(y<MIN_Y)return null;let k=key(x,y,z);if(edits.has(k))return edits.get(k);let h=height(x,z);if(y>h)return null;if(y===h)return biome(x,z,h)==='sand'?'sand':'grass';if(y>h-4)return biome(x,z,h)==='sand'?'sand':'dirt';return 'stone'}
+const colors={grass:new THREE.Color(0x69c94b),dirt:new THREE.Color(0x8b4b32),stone:new THREE.Color(0x858b8d),sand:new THREE.Color(0xd8c080),water:new THREE.Color(0x398fbd)};
+const faces=[
+{d:[1,0,0],v:[[1,0,0],[1,1,0],[1,1,1],[1,0,1]]},{d:[-1,0,0],v:[[0,0,1],[0,1,1],[0,1,0],[0,0,0]]},
+{d:[0,1,0],v:[[0,1,1],[1,1,1],[1,1,0],[0,1,0]]},{d:[0,-1,0],v:[[0,0,0],[1,0,0],[1,0,1],[0,0,1]]},
+{d:[0,0,1],v:[[1,0,1],[1,1,1],[0,1,1],[0,0,1]]},{d:[0,0,-1],v:[[0,0,0],[0,1,0],[1,1,0],[1,0,0]]}];
+function buildFastTerrainChunk(cx,cz){
+ const x0=cx*CH,z0=cz*CH,heights=new Int16Array((CH+2)*(CH+2)),idx=(x,z)=>(x+1)*(CH+2)+(z+1);
+ // Edited voxels use the full voxel mesher; untouched procedural terrain uses exposed surfaces only.
+ for(let ecx=cx-1;ecx<=cx+1;ecx++)for(let ecz=cz-1;ecz<=cz+1;ecz++){
+  const editKeys=editsByChunk.get(ecx+','+ecz);if(!editKeys)continue;
+  for(const k of editKeys){const p=k.split(',').map(Number);if(p[0]>=x0-1&&p[0]<=x0+CH&&p[2]>=z0-1&&p[2]<=z0+CH)return null}
+ }
+ for(let x=-1;x<=CH;x++)for(let z=-1;z<=CH;z++)heights[idx(x,z)]=height(x0+x,z0+z);
+ const positions=[],normals=[],cols=[],indices=[],edgePositions=[];let count=0;
+ const addQuad=(points,n,color,shade)=>{
+  for(const p of points){positions.push(p[0],p[1],p[2]);normals.push(n[0],n[1],n[2]);cols.push(color.r*shade,color.g*shade,color.b*shade)}
+  indices.push(count,count+1,count+2,count,count+2,count+3);count+=4;
+ };
+ const addSide=(points,n,shade,lower,top)=>{
+  const stoneTop=top-3;
+  if(lower<stoneTop)addQuad(points(lower,stoneTop),n,colors.stone,shade);
+  const dirtStart=Math.max(lower,stoneTop);
+  if(dirtStart<top+.75)addQuad(points(dirtStart,top+.75),n,colors.dirt,shade);
+  addQuad(points(top+.75,top+1),n,colors.grass,shade);
+ };
+ const edgeWidth=settings.outlineWidth,edgeY=.004;
+ const addEdge=(x1,z1,x2,z2,y)=>{
+  const dx=x2-x1,dz=z2-z1,len=Math.hypot(dx,dz);if(!len)return;
+  const ox=-dz/len*edgeWidth*.5,oz=dx/len*edgeWidth*.5;
+  edgePositions.push(x1+ox,y,z1+oz,x2+ox,y,z2+oz,x2-ox,y,z2-oz,x1-ox,y,z1-oz);
+ };
+ // Greedy-merge coplanar grass top faces. Adjacent cells at the same height
+ // become one rectangle instead of four vertices per cell, with identical
+ // surface colour, height and silhouette.
+ const topUsed=new Uint8Array(CH*CH);
+ for(let x=0;x<CH;x++)for(let z=0;z<CH;z++){
+  const cell=x*CH+z;if(topUsed[cell])continue;
+  const h=heights[idx(x,z)];let width=1,depth=1;
+  while(z+depth<CH&&!topUsed[x*CH+z+depth]&&heights[idx(x,z+depth)]===h)depth++;
+  let extend=true;
+  while(x+width<CH&&extend){
+   for(let dz=0;dz<depth;dz++)if(topUsed[(x+width)*CH+z+dz]||heights[idx(x+width,z+dz)]!==h){extend=false;break}
+   if(extend)width++;
+  }
+  for(let dx=0;dx<width;dx++)for(let dz=0;dz<depth;dz++)topUsed[(x+dx)*CH+z+dz]=1;
+  const wx=x0+x,wz=z0+z,top=h+1;
+  addQuad([[wx,top,wz+depth],[wx+width,top,wz+depth],[wx+width,top,wz],[wx,top,wz]],[0,1,0],colors.grass,1.13);
+ }
+ for(let x=0;x<CH;x++)for(let z=0;z<CH;z++){
+  const wx=x0+x,wz=z0+z,h=heights[idx(x,z)],top=h+1;
+  const east=heights[idx(x+1,z)],west=heights[idx(x-1,z)],south=heights[idx(x,z+1)],north=heights[idx(x,z-1)];
+  if(h>east)addSide((lo,hi)=>[[wx+1,lo,wz],[wx+1,hi,wz],[wx+1,hi,wz+1],[wx+1,lo,wz+1]],[1,0,0],.83,east+1,h);
+  if(h>west)addSide((lo,hi)=>[[wx,lo,wz+1],[wx,hi,wz+1],[wx,hi,wz],[wx,lo,wz]],[ -1,0,0],.83,west+1,h);
+  if(h>south)addSide((lo,hi)=>[[wx+1,lo,wz+1],[wx+1,hi,wz+1],[wx,hi,wz+1],[wx,lo,wz+1]],[0,0,1],.92,south+1,h);
+  if(h>north)addSide((lo,hi)=>[[wx,lo,wz],[wx,hi,wz],[wx+1,hi,wz],[wx+1,lo,wz]],[0,0,-1],.92,north+1,h);
+  const y=top+edgeY;
+  if(h>east)addEdge(wx+1,wz,wx+1,wz+1,y);
+  if(h>west)addEdge(wx,wz,wx,wz+1,y);
+  if(h>south)addEdge(wx,wz+1,wx+1,wz+1,y);
+  if(h>north)addEdge(wx,wz,wx+1,wz,y);
+ }
+ const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(positions,3));g.setAttribute('normal',new THREE.Float32BufferAttribute(normals,3));g.setAttribute('color',new THREE.Float32BufferAttribute(cols,3));g.setIndex(indices);g.computeBoundingSphere();g.computeBoundingBox();
+ const mesh=new THREE.Mesh(g,mat);mesh.frustumCulled=true;mesh.receiveShadow=false;mesh.castShadow=false;mesh.userData.chunk=[cx,cz];
+ if(edgePositions.length){
+  const ep=[],ei=[];for(let i=0;i<edgePositions.length;i+=12){const base=ep.length/3;for(let j=0;j<12;j+=3)ep.push(edgePositions[i+j],edgePositions[i+j+1],edgePositions[i+j+2]);ei.push(base,base+1,base+2,base,base+2,base+3)}
+  const eg=new THREE.BufferGeometry();eg.setAttribute('position',new THREE.Float32BufferAttribute(ep,3));eg.setIndex(ei);eg.computeBoundingSphere();eg.computeBoundingBox();
+  const outline=new THREE.Mesh(eg,terrainOutlineMat);outline.frustumCulled=true;outline.renderOrder=3;mesh.add(outline);
+ }
+ return mesh;
+}
+function build(cx,cz){
+ const fastMesh=buildFastTerrainChunk(cx,cz);if(fastMesh)return fastMesh;
+const x0=cx*CH,z0=cz*CH,hs=new Int16Array((CH+2)*(CH+2)),bs=new Uint8Array((CH+2)*(CH+2)),facesByDir=faces.map(()=>new Map());
+const idx=(x,z)=>(x+1)*(CH+2)+(z+1);
+for(let x=-1;x<=CH;x++)for(let z=-1;z<=CH;z++){let wx=x0+x,wz=z0+z,h=height(wx,wz);hs[idx(x,z)]=h;bs[idx(x,z)]=biome(wx,wz,h)==='sand'?1:0}
+const typeAt=(x,y,z)=>{const k=key(x,y,z);if(edits.has(k))return edits.get(k);let lx=x-x0,lz=z-z0;if(lx>=-1&&lx<=CH&&lz>=-1&&lz<=CH){let i=idx(lx,lz),h=hs[i];if(y<MIN_Y||y>h)return null;if(y===h)return bs[i]?'sand':'grass';if(y>h-4)return bs[i]?'sand':'dirt';return 'stone'}return block(x,y,z)};
+const editTops=new Map(),editedCandidateYs=new Map();
+// Include edits from adjacent chunks when building this chunk's candidate
+// voxels. A mined voxel on a chunk edge exposes a face in the neighbouring
+// chunk too; considering only this chunk's edit list omitted that face.
+for(let ecx=cx-1;ecx<=cx+1;ecx++)for(let ecz=cz-1;ecz<=cz+1;ecz++){
+ const editKeys=editsByChunk.get(ecx+','+ecz);if(!editKeys)continue;
+ for(const k of editKeys){
+  const [ex,ey,ez]=k.split(',').map(Number),value=edits.get(k),col=ex+','+ez;
+  if(ecx===cx&&ecz===cz&&value)editTops.set(col,Math.max(editTops.get(col)??(MIN_Y-1),ey));
+  // A changed voxel can expose itself and the six immediately adjacent voxels.
+  for(const [dx,dz,dy] of [[0,0,0],[0,0,-1],[0,0,1],[-1,0,0],[1,0,0],[0,-1,0],[0,1,0]]){
+   const wx=ex+dx,wz=ez+dz,y=ey+dy;
+   if(wx<x0||wx>=x0+CH||wz<z0||wz>=z0+CH)continue;
+   const candidateColumn=wx+','+wz;let ys=editedCandidateYs.get(candidateColumn);
+   if(!ys){ys=new Set();editedCandidateYs.set(candidateColumn,ys)}
+   ys.add(y);
+  }
+ }
+}
+const blocks=[];
+const hasExposedNeighbor=(x,y,z)=>{
+ if(typeAt(x,y,z)===null)return true;
+ const ncx=Math.floor(x/CH),ncz=Math.floor(z/CH);
+ return (ncx!==cx||ncz!==cz)&&!loaded.has(ncx+','+ncz);
+};
+for(let x=0;x<CH;x++)for(let z=0;z<CH;z++){
+ const wx=x0+x,wz=z0+z,baseH=hs[idx(x,z)],h=Math.max(baseH,editTops.get(wx+','+wz)??-1);
+ // Always include the original procedural ground surface as well as any edited top.
+  // Without baseH, placing a block above the ground raises h and drops the real
+  // grass top from the candidate set, leaving sky-visible holes around builds.
+  const candidates=new Set([MIN_Y,baseH,h]);
+ // Only voxels above a lower neighbouring column can have exposed vertical terrain faces.
+ for(const nh of [hs[idx(x+1,z)],hs[idx(x-1,z)],hs[idx(x,z+1)],hs[idx(x,z-1)]]){
+  for(let y=Math.max(MIN_Y,nh+1);y<=h;y++)candidates.add(y);
+ }
+ // Preserve the existing exposed wall on borders whose adjacent chunk is not resident.
+ if(x===0&&!loaded.has((cx-1)+','+cz)||x===CH-1&&!loaded.has((cx+1)+','+cz)||z===0&&!loaded.has(cx+','+(cz-1))||z===CH-1&&!loaded.has(cx+','+(cz+1))){
+  for(let y=MIN_Y;y<=h;y++)candidates.add(y);
+ }
+ const editedYs=editedCandidateYs.get(wx+','+wz);
+ if(editedYs)for(const y of editedYs)if(y>=MIN_Y&&y<=MAX)candidates.add(y);
+ for(const y of candidates){
+  const type=typeAt(wx,y,wz);if(!type)continue;
+  if(y===MIN_Y||typeAt(wx,y+1,wz)===null||typeAt(wx,y-1,wz)===null||
+     hasExposedNeighbor(wx+1,y,wz)||hasExposedNeighbor(wx-1,y,wz)||
+     hasExposedNeighbor(wx,y,wz+1)||hasExposedNeighbor(wx,y,wz-1)){
+   blocks.push([wx,y,wz,type]);
+  }
+ }
+}
+const positions=[],normals=[],cols=[],indices=[];let count=0;
+for(let fi=0;fi<faces.length;fi++){
+const f=faces[fi];
+// Build exposed top surfaces directly from the authoritative voxel data.
+// This avoids top-face omissions in the greedy side-face mask after block edits.
+if(fi===2){
+ for(const [x,y,z,type] of blocks){
+  if(typeAt(x,y+1,z)!==null)continue;
+  const color=colors[type];
+  for(const vertex of f.v){
+   positions.push(x+vertex[0],y+vertex[1],z+vertex[2]);
+   normals.push(0,1,0);
+   cols.push(color.r*1.13,color.g*1.13,color.b*1.13);
+  }
+  indices.push(count,count+1,count+2,count,count+2,count+3);count+=4;
+ }
+ continue;
+}
+const n=f.d,v0=f.v[0],u=[f.v[1][0]-v0[0],f.v[1][1]-v0[1],f.v[1][2]-v0[2]],v=[f.v[3][0]-v0[0],f.v[3][1]-v0[1],f.v[3][2]-v0[2]];
+const na=n.findIndex(q=>q!==0),ua=u.findIndex(q=>q!==0),va=v.findIndex(q=>q!==0),ns=n[na],us=u[ua],vs=v[va],planes=facesByDir[fi];
+for(const [x,y,z,type] of blocks){const c=[x,y,z],neighbor=[x+n[0],y+n[1],z+n[2]];// Decide face visibility from voxel data only, never from neighbour load order.
+// This prevents both chunks from omitting a shared face after streaming/unloading.
+const neighborExists=typeAt(...neighbor)!==null;
+const neighborCX=Math.floor(neighbor[0]/CH),neighborCZ=Math.floor(neighbor[2]/CH);
+const crossesChunk=neighborCX!==cx||neighborCZ!==cz;
+// A chunk must not cull a border face against voxel data from a neighbour
+// that is not resident in the scene; otherwise streamed terrain can look cut away.
+if(neighborExists&&(!crossesChunk||loaded.has(neighborCX+','+neighborCZ)))continue;
+const plane=c[na]+(ns>0?1:0),iu=us*c[ua],iv=vs*c[va];let entry=planes.get(plane);if(!entry){entry={mask:new Map(),minU:Infinity,maxU:-Infinity,minV:Infinity,maxV:-Infinity};planes.set(plane,entry)}entry.minU=Math.min(entry.minU,iu);entry.maxU=Math.max(entry.maxU,iu);entry.minV=Math.min(entry.minV,iv);entry.maxV=Math.max(entry.maxV,iv);entry.mask.set(iu+','+iv,type)}
+for(const [plane,entry] of planes){const {mask,minU,maxU,minV,maxV}=entry;for(let iu=minU;iu<=maxU;iu++)for(let iv=minV;iv<=maxV;iv++){const cell=iu+','+iv,type=mask.get(cell);if(!type)continue;let width=1;while(iu+width<=maxU&&mask.get((iu+width)+','+iv)===type)width++;let height=1,ok=true;while(iv+height<=maxV&&ok){for(let q=0;q<width;q++)if(mask.get((iu+q)+','+(iv+height))!==type){ok=false;break}if(ok)height++}// Keep grass side faces as individual 1x1 block faces so the 4px band repeats per block.
+if(n[1]===0){width=1;height=1}
+for(let a=0;a<width;a++)for(let b=0;b<height;b++)mask.delete((iu+a)+','+(iv+b));
+const c=[0,0,0];c[na]=plane-(ns>0?1:0);c[ua]=us*iu;c[va]=vs*iv;const base=[c[0]+v0[0],c[1]+v0[1],c[2]+v0[2]],p0=base,p1=[base[0]+u[0]*width,base[1]+u[1]*width,base[2]+u[2]*width],p3=[base[0]+v[0]*height,base[1]+v[1]*height,base[2]+v[2]*height],p2=[p1[0]+v[0]*height,p1[1]+v[1]*height,p1[2]+v[2]*height];
+const shade=n[1]===1?1.13:n[1]===-1?.65:n[0]!==0?.83:.92,color=colors[type];
+const grassSide=type==='grass'&&n[1]===0,sideSoil=colors.dirt;
+const quad=[p0,p1,p2,p3];
+function addFlatQuad(points,faceColor){
+ for(const p of points){positions.push(...p);normals.push(...n);cols.push(faceColor.r*shade,faceColor.g*shade,faceColor.b*shade)}
+ indices.push(count,count+1,count+2,count,count+2,count+3);count+=4;
+}
+if(grassSide){
+ // Exact 16px side tile: the upper 4/16 (0.25 world units) is solid grass green.
+ const topY=Math.max(...quad.map(p=>p[1])),cutY=topY-.25;
+ const verticalOnU=Math.abs(p1[1]-p0[1])>Math.abs(p3[1]-p0[1]);
+ const lowA=verticalOnU?p0:p0,lowB=verticalOnU?p3:p1;
+ const highA=verticalOnU?p1:p3,highB=verticalOnU?p2:p2;
+ const tA=(cutY-lowA[1])/(highA[1]-lowA[1]),tB=(cutY-lowB[1])/(highB[1]-lowB[1]);
+ const mix=(a,b,t)=>a.map((v,k)=>v+(b[k]-v)*t);
+ const midA=mix(lowA,highA,Math.max(0,Math.min(1,tA))),midB=mix(lowB,highB,Math.max(0,Math.min(1,tB)));
+ if(verticalOnU){
+  // Preserve the original face winding so the split side bands remain visible.
+  addFlatQuad([p0,midA,midB,p3],sideSoil);
+  addFlatQuad([midA,p1,p2,midB],colors.grass);
+ }else{
+  addFlatQuad([p0,p1,midB,midA],sideSoil);
+  addFlatQuad([midA,midB,p2,p3],colors.grass);
+ }
+}else addFlatQuad(quad,color);
+}}}
+const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(positions,3));g.setAttribute('normal',new THREE.Float32BufferAttribute(normals,3));g.setAttribute('color',new THREE.Float32BufferAttribute(cols,3));g.setIndex(indices);g.computeBoundingSphere();g.computeBoundingBox();const mesh=new THREE.Mesh(g,mat);// Use computed geometry bounds to skip off-screen chunks during rendering.
+mesh.frustumCulled=true;mesh.receiveShadow=false;mesh.castShadow=false;mesh.userData.chunk=[cx,cz];
+mesh.userData.edgeSkirts={};
+
+// Thin .02-unit black outlines only where the top height changes; avoid a grid on flat terrain.
+const edgePositions=[];
+const edgeWidth=settings.outlineWidth,edgeY=.004;
+const topByColumn=new Map();
+for(const [wx,wy,wz] of blocks){const k=wx+','+wz;topByColumn.set(k,Math.max(topByColumn.get(k)??-Infinity,wy))}
+function addTopEdge(x1,z1,x2,z2,y){
+ const dx=x2-x1,dz=z2-z1,len=Math.hypot(dx,dz);if(!len)return;
+ const ox=-dz/len*edgeWidth*.5,oz=dx/len*edgeWidth*.5;
+ edgePositions.push(x1+ox,y,z1+oz,x2+ox,y,z2+oz,x2-ox,y,z2-oz,x1-ox,y,z1-oz);
+}
+function actualColumnTop(wx,wz){
+ let top=Math.max(height(wx,wz),editTops.get(wx+','+wz)??-1);
+ while(top>=0&&!typeAt(wx,top,wz))top--;
+ return top;
+}
+for(const [wx,wy,wz] of blocks){
+ if(topByColumn.get(wx+','+wz)!==wy)continue;
+ const y=wy+1+edgeY;
+ const east=topByColumn.get((wx+1)+','+wz)??actualColumnTop(wx+1,wz);
+ const west=topByColumn.get((wx-1)+','+wz)??actualColumnTop(wx-1,wz);
+ const south=topByColumn.get(wx+','+(wz+1))??actualColumnTop(wx,wz+1);
+ const north=topByColumn.get(wx+','+(wz-1))??actualColumnTop(wx,wz-1);
+ // Draw each height-change edge once, from the higher column only.
+ if(wy>east)addTopEdge(wx+1,wz,wx+1,wz+1,y);
+ if(wy>west)addTopEdge(wx,wz,wx,wz+1,y);
+ if(wy>south)addTopEdge(wx,wz+1,wx+1,wz+1,y);
+ if(wy>north)addTopEdge(wx,wz,wx+1,wz,y);
+}
+if(edgePositions.length){
+ const ep=[],ei=[];for(let i=0;i<edgePositions.length;i+=12){const base=ep.length/3;for(let j=0;j<12;j+=3)ep.push(edgePositions[i+j],edgePositions[i+j+1],edgePositions[i+j+2]);ei.push(base,base+1,base+2,base,base+2,base+3)}
+ const eg=new THREE.BufferGeometry();eg.setAttribute('position',new THREE.Float32BufferAttribute(ep,3));eg.setIndex(ei);eg.computeBoundingSphere();eg.computeBoundingBox();
+ const outline=new THREE.Mesh(eg,terrainOutlineMat);
+ outline.frustumCulled=true;outline.renderOrder=3;mesh.add(outline);
+}
+// Chunk boundaries are rendered by the voxel mesher; no oversized skirt geometry.
+return mesh
+}
+function chunkId(x,z){return Math.floor(x/CH)+','+Math.floor(z/CH)}
+function refreshLoadedChunkNeighbors(removedChunks){
+ // Queue border remeshes instead of rebuilding neighbours synchronously during
+ // chunk-unload processing. This prevents a single update from generating a
+ // burst of expensive meshes and keeps the old visible mesh until replacement.
+ const affected=new Set();
+ for(const [cx,cz] of removedChunks){
+  for(const [dx,dz] of [[-1,0],[1,0],[0,-1],[0,1]]){
+   const id=(cx+dx)+','+(cz+dz);
+   if(loaded.has(id))affected.add(id);
+  }
+ }
+ for(const id of affected){
+  if(editRebuildQueued.has(id))continue;
+  const [cx,cz]=id.split(',').map(Number);
+  editRebuildQueued.add(id);
+  editRebuildQueue.push({cx,cz,id});
+ }
+ if(affected.size)scheduleEditRebuilds();
+}
+const chunkQueue=[],queued=new Set(),wantedChunks=new Set(),frameChunks=new Set(),playerCoreChunks=new Set();
+const chunkFrustum=new THREE.Frustum(),chunkViewProjection=new THREE.Matrix4();
+const chunkBox=new THREE.Box3(),chunkCorner=new THREE.Vector3();
+const chunkRayOrigin=new THREE.Vector3(),chunkRayDirection=new THREE.Vector3();
+let lastChunkRefresh=0,lastChunkCameraYaw=NaN,lastChunkCameraPitch=NaN;
+function updateChunks(now=performance.now(),force=false){
+ const cameraTurned=Math.abs(cameraYaw-lastChunkCameraYaw)>.01||Math.abs(cameraPitch-lastChunkCameraPitch)>.01;
+ if(!force&&now-lastChunkRefresh<33&&!cameraTurned)return;
+ lastChunkRefresh=now;lastChunkCameraYaw=cameraYaw;lastChunkCameraPitch=cameraPitch;
+ camera.updateMatrixWorld(true);
+ camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
+ chunkViewProjection.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse);
+ chunkFrustum.setFromProjectionMatrix(chunkViewProjection);
+ const camPos=camera.position;
+ // Select chunks by testing each complete chunk AABB against the real camera
+ // frustum. Corner-ray ground projections are incomplete when upper screen
+ // rays point above the horizon (notably at 0.50x orthographic zoom), which
+ // caused valid on-screen chunks to be omitted from frameChunks and unloaded.
+ let scanRadius=12;
+ if(camera.isOrthographicCamera){
+  const halfW=Math.abs(camera.right-camera.left)/(2*Math.max(camera.zoom,.001));
+  const halfH=Math.abs(camera.top-camera.bottom)/(2*Math.max(camera.zoom,.001));
+  // Convert the vertical screen span into its ground-plane reach. At low
+  // camera pitch the footprint stretches dramatically toward the horizon.
+  // Include the camera's horizontal orbit offset and a safety margin so the
+  // frustum scan never stops short of chunks that can enter the frame.
+  const groundHalfH=halfH/Math.max(Math.abs(Math.sin(cameraPitch)),.15);
+  const orbitReach=Math.abs(cameraDistance*Math.cos(cameraPitch));
+  scanRadius=Math.max(8,Math.ceil((2*(halfW+groundHalfH)+orbitReach)/CH)+6);
+ }
+ const scanCX=Math.floor(player.x/CH),scanCZ=Math.floor(player.z/CH);
+ frameChunks.clear();
+ for(let cx=scanCX-scanRadius;cx<=scanCX+scanRadius;cx++){
+  for(let cz=scanCZ-scanRadius;cz<=scanCZ+scanRadius;cz++){
+   // Expand candidate bounds by half a chunk in X/Z. The camera frustum
+   // can graze a chunk while its terrain top remains visible (especially at
+   // 0.50x orthographic zoom and on mobile aspect ratios). A one-unit pad
+   // was too small and caused edge/behind-player chunks to be skipped.
+   // This only affects chunk residency; it does not alter terrain geometry
+   // or the camera/render settings.
+   chunkBox.min.set((cx*CH-CH*.5),MIN_Y-1,(cz*CH-CH*.5));
+   chunkBox.max.set(((cx+1)*CH+CH*.5),(MAX+2),((cz+1)*CH+CH*.5));
+   if(chunkFrustum.intersectsBox(chunkBox))frameChunks.add(cx+','+cz);
+  }
+ }
+ // Track recent movement and prefetch a 12-block step ahead without snapping player movement.
+ const moveDX=player.x-streamSampleX,moveDZ=player.z-streamSampleZ;
+ if(moveDX*moveDX+moveDZ*moveDZ>=.04){const inv=1/Math.hypot(moveDX,moveDZ);streamDirectionX=moveDX*inv;streamDirectionZ=moveDZ*inv;streamSampleX=player.x;streamSampleZ=player.z;}
+ // Expand the player-centred loaded core as camera distance increases.
+ // At 5x it remains 11x11; at 10x it grows to 15x15.
+ playerCoreChunks.clear();
+ const pcx=Math.floor(player.x/CH),pcz=Math.floor(player.z/CH);
+ const coreRadius=3;
+ for(let dx=-coreRadius;dx<=coreRadius;dx++)for(let dz=-coreRadius;dz<=coreRadius;dz++)playerCoreChunks.add((pcx+dx)+','+(pcz+dz));
+ // Keep the on-screen set separate from the small player-near prefetch ring.
+ // Expanding a 5x5 ring around every visible chunk multiplied candidate count
+ // and sorting work dramatically on wide/zoomed-out mobile views.
+ // Do not use the approximate chunk-footprint rectangle as a visibility
+ // test. At 0.50x orthographic zoom, corner rays can be nearly horizontal;
+ // an incomplete footprint incorrectly hides chunks that are already loaded.
+ // Chunk meshes remain visible; renderer culls them using geometry bounds.
+ // Increase prefetch margin at long camera distances to reduce terrain unloading.
+ wantedChunks.clear();
+ const candidates=new Map();
+ const addCandidate=(id,priority)=>{const [cx,cz]=id.split(',').map(Number);const dx=(cx*CH+CH*.5)-player.x,dz=(cz*CH+CH*.5)-player.z;const distance=dx*dx+dz*dz;const old=candidates.get(id);if(!old||priority<old.priority)candidates.set(id,{id,priority,distance})};
+ for(const id of playerCoreChunks)addCandidate(id,0);
+ for(const id of frameChunks)addCandidate(id,1);
+ // Preload two chunk rings outside the camera frustum so fast camera turns
+ // reveal already-generated terrain instead of waiting for a fresh worker job.
+ for(const id of frameChunks){
+  const [cx,cz]=id.split(',').map(Number);
+  for(let dx=-2;dx<=2;dx++)for(let dz=-2;dz<=2;dz++){
+   const ring=Math.max(Math.abs(dx),Math.abs(dz));
+   if(ring>0)addCandidate((cx+dx)+','+(cz+dz),2+ring*.1);
+  }
+ }
+ // Prefetch only around the player core, not around every visible chunk.
+ // The latter creates thousands of duplicate candidates on large viewports.
+ for(const id of playerCoreChunks){const [cx,cz]=id.split(',').map(Number);for(let dx=-2;dx<=2;dx++)for(let dz=-2;dz<=2;dz++)addCandidate((cx+dx)+','+(cz+dz),2)}
+ if(streamDirectionX||streamDirectionZ){
+  const aheadCX=Math.floor((player.x+streamDirectionX*STREAM_STEP)/CH),aheadCZ=Math.floor((player.z+streamDirectionZ*STREAM_STEP)/CH);
+  for(let dx=-1;dx<=1;dx++)for(let dz=-1;dz<=1;dz++)addCandidate((aheadCX+dx)+','+(aheadCZ+dz),1.5);
+ }
+
+ // Keep every frustum-visible chunk resident, plus one additional ring of nearby chunks.
+ // Chunk creation is paced by a small per-frame time budget to protect frame time.
+ const residencyLimit=Math.min(900,Math.max(225,frameChunks.size+(16*scanRadius+40)));
+ const bounded=[...candidates.values()].sort((a,b)=>a.priority-b.priority||a.distance-b.distance).slice(0,residencyLimit);
+ for(const item of bounded)wantedChunks.add(item.id);
+ for(let i=chunkQueue.length-1;i>=0;i--){
+  const q=chunkQueue[i];
+  if(!wantedChunks.has(q.id)){queued.delete(q.id);chunkQueue.splice(i,1)}
+ }
+ const pending=[];
+ for(const id of wantedChunks)if(!loaded.has(id)&&!queued.has(id)&&!workerQueued.has(id)){
+  const [cx,cz]=id.split(',').map(Number);
+  const dx=(cx*CH+CH*.5)-camPos.x,dz=(cz*CH+CH*.5)-camPos.z;
+  pending.push({cx,cz,id,priority:dx*dx+dz*dz,frame:frameChunks.has(id),core:playerCoreChunks.has(id)});
+ }
+ pending.sort((a,b)=>(Number(b.core)-Number(a.core))||(Number(b.frame)-Number(a.frame))||(a.priority-b.priority));
+ for(const q of pending){chunkQueue.push(q);queued.add(q.id)}
+ // Refresh priority only when the camera/player footprint changes.
+ for(const q of chunkQueue){
+  q.frame=frameChunks.has(q.id);q.core=playerCoreChunks.has(q.id);
+  const dx=(q.cx*CH+CH*.5)-camPos.x,dz=(q.cz*CH+CH*.5)-camPos.z;
+  q.priority=dx*dx+dz*dz;
+ }
+ chunkQueue.sort((a,b)=>(Number(b.core)-Number(a.core))||(Number(b.frame)-Number(a.frame))||(a.priority-b.priority));
+ const removedChunks=[];
+ for(const [id,m] of loaded){
+  if(!wantedChunks.has(id)){
+   const [cx,cz]=id.split(',').map(Number);
+   cacheChunkMesh(id,m);loaded.delete(id);removedChunks.push([cx,cz]);
+  }
+ }
+ // Neighbour meshes use residency to decide whether a chunk-border face is
+ // hidden. Rebuild surviving neighbours after unload so their exposed faces
+ // are restored immediately.
+ refreshLoadedChunkNeighbors(removedChunks);
+}
+let lastChunkBuild=0;
+const terrainWorkers=[];
+const workerQueued=new Set();
+const workerJobs=new Map();
+const workerJobOwners=new Map();
+let nextTerrainWorker=0;
+function createTerrainWorker(){
+ const worker=new Worker(new URL('./js/terrain-worker.js',import.meta.url),{type:'module'});
+ worker.onmessage=({data})=>{
+  const id=data.id;
+  workerQueued.delete(id);workerJobs.delete(id);workerJobOwners.delete(id);
+  if(data.error){
+   if(wantedChunks.has(id)&&!loaded.has(id)){
+    const [cx,cz]=id.split(',').map(Number),fallback=build(cx,cz);
+    showChunkMesh(id,fallback);
+    refreshLoadedChunkNeighbors([[cx,cz]]);
+   }
+   return;
+  }
+  if(!wantedChunks.has(id)||loaded.has(id))return;
+  const cx=data.cx,cz=data.cz;
+  if(hasNearbyChunkEdits(cx,cz)){
+   const fallback=build(cx,cz);
+   showChunkMesh(id,fallback);
+   refreshLoadedChunkNeighbors([[cx,cz]]);
+   return;
+  }
+  const geometry=new THREE.BufferGeometry();
+  geometry.setAttribute('position',new THREE.BufferAttribute(data.positions,3));
+  geometry.setAttribute('normal',new THREE.BufferAttribute(data.normals,3));
+  geometry.setAttribute('color',new THREE.BufferAttribute(data.colors,3));
+  geometry.setIndex(new THREE.BufferAttribute(data.indices,1));
+  geometry.computeBoundingSphere();geometry.computeBoundingBox();
+  const mesh=new THREE.Mesh(geometry,mat);
+  mesh.frustumCulled=true;mesh.receiveShadow=false;mesh.castShadow=false;mesh.userData.chunk=[cx,cz];
+  if(data.edgePositions.length){
+   const ep=[],ei=[];
+   for(let i=0;i<data.edgePositions.length;i+=12){
+    const base=ep.length/3;
+    for(let j=0;j<12;j+=3)ep.push(data.edgePositions[i+j],data.edgePositions[i+j+1],data.edgePositions[i+j+2]);
+    ei.push(base,base+1,base+2,base,base+2,base+3);
+   }
+   const eg=new THREE.BufferGeometry();
+   eg.setAttribute('position',new THREE.Float32BufferAttribute(ep,3));
+   eg.setIndex(ei);eg.computeBoundingSphere();eg.computeBoundingBox();
+   const outline=new THREE.Mesh(eg,terrainOutlineMat);
+   outline.frustumCulled=true;outline.renderOrder=3;mesh.add(outline);
+  }
+  showChunkMesh(id,mesh);
+  refreshLoadedChunkNeighbors([[cx,cz]]);
+ };
+ worker.onerror=()=>{
+  worker.terminate();
+  const failedJobs=[];
+  for(const [id,owner] of workerJobOwners)if(owner===worker){
+   const job=workerJobs.get(id);
+   workerQueued.delete(id);workerJobs.delete(id);workerJobOwners.delete(id);
+   if(job&&wantedChunks.has(id)&&!loaded.has(id))failedJobs.push(job);
+  }
+  const index=terrainWorkers.indexOf(worker);
+  if(index>=0)terrainWorkers.splice(index,1);
+  if(terrainWorkers.length)nextTerrainWorker%=terrainWorkers.length;
+  for(const job of failedJobs){chunkQueue.push(job);queued.add(job.id)}
+ };
+ return worker;
+}
+try{
+ // Two workers allow terrain generation to proceed in parallel without
+ // creating an excessive worker count on low-memory mobile devices.
+ for(let i=0;i<2;i++)terrainWorkers.push(createTerrainWorker());
+}catch(error){
+ for(const worker of terrainWorkers)worker.terminate();
+ terrainWorkers.length=0;
+}
+function hasNearbyChunkEdits(cx,cz){
+ for(let ecx=cx-1;ecx<=cx+1;ecx++)for(let ecz=cz-1;ecz<=cz+1;ecz++){
+  if(editsByChunk.has(ecx+','+ecz))return true;
+ }
+ return false;
+}
+// Process up to the configured chunk count each frame (maximum 20).
+// Keep chunk builds on the fast terrain mesher whenever a chunk has no edits.
+function processChunkQueue(){
+ if(!chunkQueue.length)return;
+ // Clean procedural chunks are meshed off-thread; edited chunks use the
+ // existing voxel mesher so block placement/mining remains authoritative.
+ // Keep the worker fed when a wide FOV exposes many new chunks at once.
+ // The worker performs mesh generation off the render thread; bounded
+ // in-flight work prevents an unbounded queue on lower-memory devices.
+ const maxDispatch=terrainWorkers.length?4:1;
+ const maxInFlight=terrainWorkers.length?Math.min(8,terrainWorkers.length*3):0;
+ let dispatched=0;
+ while(chunkQueue.length&&dispatched<maxDispatch&&(!terrainWorkers.length||workerQueued.size<maxInFlight)){
+  let q;
+  while(chunkQueue.length&&!q){
+   const next=chunkQueue.shift();queued.delete(next.id);
+   if(!loaded.has(next.id)&&wantedChunks.has(next.id)&&!workerQueued.has(next.id))q=next;
+  }
+  if(!q)break;
+  let m=reusableChunkMeshes.get(q.id);
+  if(m&&m.userData.neighborMask!==chunkNeighborMask(q.cx,q.cz)){
+   reusableChunkMeshes.delete(q.id);disposeChunkMesh(m);m=null;
+  }else if(m)reusableChunkMeshes.delete(q.id);
+  if(m){
+   showChunkMesh(q.id,m);
+   refreshLoadedChunkNeighbors([[q.cx,q.cz]]);
+  }else if(terrainWorkers.length&&!hasNearbyChunkEdits(q.cx,q.cz)){
+   const worker=terrainWorkers[nextTerrainWorker++%terrainWorkers.length];
+   workerQueued.add(q.id);workerJobs.set(q.id,q);workerJobOwners.set(q.id,worker);
+   worker.postMessage({id:q.id,cx:q.cx,cz:q.cz,outlineWidth:settings.outlineWidth});
+  }else{
+   const fresh=build(q.cx,q.cz);
+   showChunkMesh(q.id,fresh);
+   refreshLoadedChunkNeighbors([[q.cx,q.cz]]);
+  }
+  lastChunkBuild=performance.now();dispatched++;
+ }
+}
+function showChunkMesh(id,mesh){
+ mesh.visible=true;mesh.renderOrder=0;
+ worldRoot.add(mesh);
+ loaded.set(id,mesh);
+}
+function hideChunkMesh(mesh){
+ worldRoot.remove(mesh);
+}
+function disposeChunkMesh(mesh){
+ hideChunkMesh(mesh);
+ if(mesh.geometry)mesh.geometry.dispose();
+ for(const child of mesh.children){if(child.geometry)child.geometry.dispose();if(child.material&&child.material!==terrainOutlineMat){if(Array.isArray(child.material))child.material.forEach(m=>{if(m!==terrainOutlineMat)m.dispose()});else child.material.dispose()}}
+}
+function chunkNeighborMask(cx,cz){return (loaded.has((cx-1)+','+cz)?1:0)|(loaded.has((cx+1)+','+cz)?2:0)|(loaded.has(cx+','+(cz-1))?4:0)|(loaded.has(cx+','+(cz+1))?8:0)}
+function cacheChunkMesh(id,mesh){
+ const [cx,cz]=id.split(',').map(Number);mesh.userData.neighborMask=chunkNeighborMask(cx,cz);
+ hideChunkMesh(mesh);
+ if(reusableChunkMeshes.has(id))disposeChunkMesh(reusableChunkMeshes.get(id));
+ reusableChunkMeshes.set(id,mesh);
+ while(reusableChunkMeshes.size>Math.max(0,Math.floor(settings.reusableChunkMeshes??8))){
+  const oldest=reusableChunkMeshes.keys().next().value;
+  const stale=reusableChunkMeshes.get(oldest);reusableChunkMeshes.delete(oldest);disposeChunkMesh(stale);
+ }
+}
+function invalidateCachedChunk(id){const cached=reusableChunkMeshes.get(id);if(!cached)return;reusableChunkMeshes.delete(id);disposeChunkMesh(cached);}
+// Mesh edits away from the input/render hot path. Keep the old chunk visible
+// until its replacement is ready, and coalesce repeated edits to the same chunk.
+const editRebuildQueue=[],editRebuildQueued=new Set();
+let editRebuildScheduled=false;
+function scheduleEditRebuilds(){
+ if(editRebuildScheduled||!editRebuildQueue.length)return;
+ editRebuildScheduled=true;
+ const run=()=>{
+  editRebuildScheduled=false;
+  // Serialize expensive edit remeshes behind streaming builds to avoid
+  // stacking two full geometry builds into the same frame.
+  if(chunkQueue.length||workerQueued.size>1){editRebuildScheduled=true;requestAnimationFrame(run);return;}
+  let built=0;
+  while(editRebuildQueue.length&&built<1){
+   const job=editRebuildQueue.shift();editRebuildQueued.delete(job.id);
+   const old=loaded.get(job.id);
+   if(old){
+    const fresh=build(job.cx,job.cz);
+    showChunkMesh(job.id,fresh);disposeChunkMesh(old);
+   }else if(!queued.has(job.id)){
+    chunkQueue.push({cx:job.cx,cz:job.cz,id:job.id});queued.add(job.id);
+   }
+   built++;
+  }
+  if(editRebuildQueue.length)scheduleEditRebuilds();
+ };
+ // Start on the very next frame instead of waiting for an idle period.
+ // Only one affected chunk is rebuilt per frame; the old mesh stays visible until replacement.
+ requestAnimationFrame(run);
+}
+function rebuildAt(x,z){
+ const cx=Math.floor(x/CH),cz=Math.floor(z/CH),lx=((x%CH)+CH)%CH,lz=((z%CH)+CH)%CH;
+ const affected=[[cx,cz]];
+ if(lx===0)affected.push([cx-1,cz]);if(lx===CH-1)affected.push([cx+1,cz]);
+ if(lz===0)affected.push([cx,cz-1]);if(lz===CH-1)affected.push([cx,cz+1]);
+ for(const [a,b] of affected){
+  const id=a+','+b;
+  invalidateCachedChunk(id);
+  if(editRebuildQueued.has(id))continue;
+  editRebuildQueued.add(id);editRebuildQueue.push({cx:a,cz:b,id});
+ }
+ scheduleEditRebuilds();
+}
+const mouseNDC=new THREE.Vector2(0,0),rayCandidates=[];
+function updateMouseNDC(e){const r=renderer.domElement.getBoundingClientRect();mouseNDC.set(((e.clientX-r.left)/r.width)*2-1,-((e.clientY-r.top)/r.height)*2+1)}
+const selection=new THREE.Group();
+const faceOutline=new THREE.Group();selection.add(faceOutline);
+const selectionMaterial=new THREE.MeshBasicMaterial({color:0x000000,transparent:false,opacity:1,depthTest:true,depthWrite:true,polygonOffset:true,polygonOffsetFactor:-1,polygonOffsetUnits:-1,side:THREE.DoubleSide});
+const selectionOutline=new THREE.Mesh(new THREE.BufferGeometry(),selectionMaterial);
+selectionOutline.renderOrder=9999;selectionOutline.frustumCulled=false;faceOutline.add(selectionOutline)
+const highlightMaterial=new THREE.MeshBasicMaterial({color:0x000000,transparent:true,opacity:settings.highlightOpacity,depthTest:true,depthWrite:false,side:THREE.FrontSide});
+const highlightMesh=new THREE.Group();highlightMesh.renderOrder=998;highlightMesh.frustumCulled=false;
+const highlightFaceGeometry=new THREE.PlaneGeometry(1,1);
+const highlightFaceTransforms=[
+ [0,0,.503,0,0,0],[0,0,-.503,0,Math.PI,0],
+ [.503,0,0,0,Math.PI/2,0],[-.503,0,0,0,-Math.PI/2,0],
+ [0,.503,0,-Math.PI/2,0,0],[0,-.503,0,Math.PI/2,0,0]
+];
+for(const [x,y,z,rx,ry,rz] of highlightFaceTransforms){
+ const face=new THREE.Mesh(highlightFaceGeometry,highlightMaterial);
+ face.position.set(x,y,z);face.rotation.set(rx,ry,rz);face.renderOrder=998;face.frustumCulled=false;
+ highlightMesh.add(face);
+}
+selection.add(highlightMesh);
+selection.renderOrder=998;selection.frustumCulled=false;selection.visible=false;worldRoot.add(selection);
+function updateSelectionThickness(){
+ const t=Math.max(.002,Math.min(.2,settings.selectionWidth)),outer=.5,inner=outer-t;
+ const p=[[-outer,-outer,0],[outer,-outer,0],[outer,outer,0],[-outer,outer,0],[-inner,-inner,0],[inner,-inner,0],[inner,inner,0],[-inner,inner,0]];
+ const indices=[];
+ for(let i=0;i<4;i++){const n=(i+1)%4;indices.push(i,n,n+4,i,n+4,i+4)}
+ const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(p.flat(),3));g.setIndex(indices);g.computeVertexNormals();g.computeBoundingSphere();
+ const old=selectionOutline.geometry;selectionOutline.geometry=g;if(old)old.dispose();
+}
+function applySelectionStyle(){
+ const outline=settings.selectionMode!=='highlight',highlight=settings.selectionMode!=='outline';
+ faceOutline.visible=outline;highlightMesh.visible=highlight;
+ selectionMaterial.color.set(settings.outlineColor||'#000000');
+ const color=settings.highlightColor==='white'?0xffffff:0x000000;
+ highlightMaterial.color.setHex(color);
+ highlightMaterial.opacity=settings.highlightOpacity;
+}
+updateSelectionThickness();applySelectionStyle();
+let selectionTick=0;
+function updateSelection(now){
+ if(now-selectionTick<50)return;selectionTick=now;
+ refreshTarget();
+ if(!selected){selection.visible=false;return}
+ // Resolve the selected voxel centre and world-space face normal independently.
+ const normal=selected.face.normal.clone().transformDirection(selected.object.matrixWorld).normalize();
+ const p=selected.point.clone().addScaledVector(normal,-.001);
+ const center=new THREE.Vector3(Math.floor(p.x)+.5,Math.floor(p.y)+.5,Math.floor(p.z)+.5);
+ selection.position.copy(center);
+ const outlineThickness=Math.max(.002,Math.min(.2,settings.selectionWidth));
+  // Keep the outline outside the highlight shell so transparent highlight pixels cannot tint its colour.
+  faceOutline.position.copy(normal).multiplyScalar(.506);
+ faceOutline.quaternion.setFromUnitVectors(new THREE.Vector3(0,0,1),normal);
+ selection.visible=true;
+}
+const cameraTargetPosition=new THREE.Vector3(),cameraOrbitOffset=new THREE.Vector3();
+let shadowColumnX=NaN,shadowColumnZ=NaN,shadowGroundY=0;
+function updateCamera(){
+ yaw=cameraTargetYaw;
+ // At the exact top-down angle, world-up is parallel to the viewing direction.
+ // Use the horizontal limiting up-vector so the camera remains stable at 90 degrees.
+ const cp=Math.cos(cameraPitch),sp=Math.sin(cameraPitch);
+ if(Math.abs(cp)<1e-7)camera.up.set(-Math.sin(cameraYaw),0,-Math.cos(cameraYaw));
+ else camera.up.set(0,1,0);
+ // Reuse camera vectors to avoid allocating new objects in the per-frame loop.
+ cameraTargetPosition.set(player.x,player.y-.35,player.z);
+ cameraOrbitOffset.set(Math.sin(cameraYaw)*cp,sp,Math.cos(cameraYaw)*cp).normalize().multiplyScalar(cameraDistance);
+ camera.position.copy(cameraTargetPosition).add(cameraOrbitOffset);camera.lookAt(cameraTargetPosition);
+ avatar.position.set(player.x,player.y-1.25,player.z);avatar.rotation.y=playerFacingYaw;avatar.visible=true;
+ miningUniforms.uPlayerWorld.value.set(Math.floor(player.x)+.5,player.y-.45,Math.floor(player.z)+.5);
+ miningUniforms.uFeetY.value=player.y-PLAYER_BOTTOM;
+ camHorizVec.set(-Math.sin(cameraYaw),-Math.cos(cameraYaw));
+ miningUniforms.uCamHoriz.value.copy(camHorizVec);
+ miningUniforms.uCaveRadius.value=Math.max(3,Math.min(20,settings.miningRadius??8));
+ miningUniforms.uCaveHeight.value=Math.max(0,Math.min(8,settings.miningHeight??4));
+ miningUniforms.uMiningActive.value=miningMode?1:0;
+ miningLight.position.set(player.x,player.y+.4,player.z);
+ miningLight.intensity=miningMode?2.8:0;
+ // Track actual surface (including mined tunnels and placed blocks) for the ground shadow.
+ const columnX=Math.floor(player.x),columnZ=Math.floor(player.z);
+ if(columnX!==shadowColumnX||columnZ!==shadowColumnZ||groundProbeDirty){
+  shadowColumnX=columnX;shadowColumnZ=columnZ;shadowGroundY=cachedGroundTopAt(player.x,player.z,player.y-PLAYER_BOTTOM+.08);
+ }
+ shadow.position.set(player.x,shadowGroundY+.035,player.z);shadow.visible=true;
+}
+function smoothArrowCamera(dt){
+ const blend=1-Math.exp(-14*Math.min(dt,.05));
+ const yawDelta=Math.atan2(Math.sin(cameraTargetYaw-cameraYaw),Math.cos(cameraTargetYaw-cameraYaw));
+ cameraYaw+=yawDelta*blend;
+ cameraPitch+=(cameraTargetPitch-cameraPitch)*blend;
+}
+function isInsideCaveSlice(pt){
+ const dx=Math.abs(pt.x-miningUniforms.uPlayerWorld.value.x);
+ const dz=Math.abs(pt.z-miningUniforms.uPlayerWorld.value.z);
+ const feetY=miningUniforms.uFeetY.value;
+ const r=miningUniforms.uCaveRadius.value;
+ const h=miningUniforms.uCaveHeight.value;
+ const d=miningUniforms.uCaveDepth.value;
+ if(dx>r+.002||dz>r+.002)return false;
+ if(pt.y<feetY-d-.002||pt.y>feetY+h+.002)return false;
+ if(pt.y>feetY+.05){
+  const front=(pt.x-miningUniforms.uPlayerWorld.value.x)*miningUniforms.uCamHoriz.value.x+(pt.z-miningUniforms.uPlayerWorld.value.z)*miningUniforms.uCamHoriz.value.y;
+  if(front<-.2)return false;
+ }
+ return true;
+}
+function refreshTarget(){
+ ray.far=cameraDistance+CH*2;
+ camera.updateMatrixWorld(true);
+ ray.setFromCamera(mouseNDC,camera);
+ rayCandidates.length=0;
+ for(const m of loaded.values())if(!m.geometry.boundingBox||ray.ray.intersectsBox(m.geometry.boundingBox))rayCandidates.push(m);
+ const hits=ray.intersectObjects(rayCandidates,false);
+ if(miningMode&&hits.length){
+  // Ignore invisible terrain outside the cave slice so clicks always hit the visible cave blocks.
+  selected=hits.find(h=>isInsideCaveSlice(h.point))||null;
+ }else{
+  selected=hits.length?hits[0]:null;
+ }
+}
+const breakParticles=[];
+const particleGeometry=new THREE.BoxGeometry(.14,.14,.14);
+const particleMaterials={
+ grass:new THREE.MeshBasicMaterial({color:0x69c94b}),
+ dirt:new THREE.MeshBasicMaterial({color:0x8b4b32}),
+ stone:new THREE.MeshBasicMaterial({color:0x858b8d}),
+ sand:new THREE.MeshBasicMaterial({color:0xd8c080})
+};
+const particleGroup=new THREE.Group();
+worldRoot.add(particleGroup);
+function spawnBreakParticles(bx,by,bz,type){
+ const pMat=particleMaterials[type]||particleMaterials.stone;
+ for(let i=0;i<10;i++){
+  const mesh=new THREE.Mesh(particleGeometry,pMat);
+  mesh.position.set(bx+.2+Math.random()*.6,by+.2+Math.random()*.6,bz+.2+Math.random()*.6);
+  mesh.renderOrder=4;
+  particleGroup.add(mesh);
+  breakParticles.push({
+   mesh,
+   vx:(Math.random()-.5)*4.2,
+   vy:1.8+Math.random()*2.8,
+   vz:(Math.random()-.5)*4.2,
+   rx:(Math.random()-.5)*8,
+   ry:(Math.random()-.5)*8,
+   life:.42+Math.random()*.22,
+   maxLife:.64
+  });
+ }
+}
+function updateBreakParticles(dt){
+ for(let i=breakParticles.length-1;i>=0;i--){
+  const p=breakParticles[i];
+  p.life-=dt;
+  if(p.life<=0){
+   particleGroup.remove(p.mesh);
+   breakParticles.splice(i,1);
+   continue;
+  }
+  p.vy-=13*dt;
+  p.mesh.position.x+=p.vx*dt;
+  p.mesh.position.y+=p.vy*dt;
+  p.mesh.position.z+=p.vz*dt;
+  p.mesh.rotation.x+=p.rx*dt;
+  p.mesh.rotation.y+=p.ry*dt;
+  const s=Math.max(.01,p.life/p.maxLife);
+  p.mesh.scale.setScalar(s);
+ }
+}
+const miningToggleBtn=document.getElementById('miningToggleBtn');
+function setMiningMode(enabled){
+ miningMode=Boolean(enabled);
+ if(miningToggleBtn){
+  miningToggleBtn.classList.toggle('active',miningMode);
+  miningToggleBtn.setAttribute('aria-pressed',String(miningMode));
+  miningToggleBtn.textContent='Mining (M): '+(miningMode?'ON':'OFF');
+ }
+ miningUniforms.uMiningActive.value=miningMode?1:0;
+ selected=null;selection.visible=false;
+ msg.textContent=miningMode?'Mining cave view ON · showing only terrain around you':'Mining cave view OFF';
+}
+function toggleMiningMode(){setMiningMode(!miningMode)}
+if(miningToggleBtn)miningToggleBtn.addEventListener('click',()=>toggleMiningMode());
+function blockOverlapsPlayer(x,y,z){
+ const r=.16,bodyBottom=player.y-1.25,bodyTop=player.y+.25;
+ return x<player.x+r&&x+1>player.x-r&&z<player.z+r&&z+1>player.z-r&&y<bodyTop&&y+1>bodyBottom;
+}
+function edit(place){
+ refreshTarget();if(!selected)return;
+ const p=selected.point,n=selected.face.normal;
+ // Pick the voxel immediately outside the hit face for placement, and inside it for mining.
+ const step=place?.501:-.001;
+ const x=Math.floor(p.x+n.x*step),y=Math.floor(p.y+n.y*step),z=Math.floor(p.z+n.z*step);
+ if(y<MIN_Y||y>MAX)return;
+ if(place){
+  if(block(x,y,z)!==null||blockOverlapsPlayer(x,y,z))return;
+  setBlockEdit(x,y,z,'stone');
+ }else{
+  const prevType=block(x,y,z);
+  if(prevType===null)return;
+  if(y<=MIN_Y){msg.textContent='Reached bedrock layer';return}
+  setBlockEdit(x,y,z,null);
+  spawnBreakParticles(x,y,z,prevType);
+ }
+ refreshEditedColumnTop(x,z);
+ shadowColumnX=NaN;
+ rebuildAt(x,z);
+ selected=null;selection.visible=false;
+ if(playerModel)playerModel.triggerSwing();
+ msg.textContent=place?'Block placed':'Mined block';
+}
+let gameStarted=false,gameReady=false,isMiningHeld=false,nextHoldMineAt=0;
+const playButton=document.querySelector('#play'),loadStatus=document.querySelector('#loadStatus');
+playButton.onclick=()=>{if(!gameReady)return;gameStarted=true;document.querySelector('#start').style.display='none';document.body.classList.add('game-active');document.querySelector('#cross').style.left=(innerWidth/2)+'px';document.querySelector('#cross').style.top=(innerHeight/2)+'px';document.querySelector('#cross').style.display='block';msg.textContent='Click/Hold to mine · Right-click to place · M: Cave View'};
+const panel=document.querySelector('#settings');
+function toggleSettings(){settingsOpen=!settingsOpen;isMiningHeld=false;panel.classList.toggle('open',settingsOpen);document.querySelector('#cross').style.display=gameStarted&&!settingsOpen?'block':'none'}
+function enableFly(){fly=true;vy=0;grounded=false}
+function disableFly(){fly=false;vy=0}
+function toggleFly(){if(fly)disableFly();else enableFly()}
+document.addEventListener('keydown',e=>{
+ if(e.code==='KeyP'&&!e.repeat){e.preventDefault();toggleSettings();return}
+ if(e.code==='KeyM'&&!e.repeat){e.preventDefault();toggleMiningMode();return}
+ if(e.code==='KeyG'&&!e.repeat){e.preventDefault();toggleFly()}
+ if(e.code.startsWith("Arrow")){
+  e.preventDefault();
+  if(e.code==="ArrowLeft")cameraTargetYaw-=.075*settings.arrowTurn;
+  if(e.code==="ArrowRight")cameraTargetYaw+=.075*settings.arrowTurn;
+  // Up raises the camera; Down lowers it.
+  if(e.code==="ArrowUp")cameraTargetPitch=Math.min(Math.PI/2,cameraTargetPitch+.045*settings.arrowTurn);
+  if(e.code==="ArrowDown")cameraTargetPitch=Math.max(.45,cameraTargetPitch-.06*settings.arrowTurn);
+  return;
+ }
+ if(e.code==='Space')e.preventDefault();
+ keys[e.code]=true;
+});
+document.querySelector('#closeSettings').onclick=toggleSettings;
+const maxFpsOptions=[...document.querySelectorAll('[data-max-fps]')];
+function applyMaxFps(value){
+ const requested=Number(value);
+ const next=[0,30,60].includes(requested)?requested:0;
+ settings.maxFps=next;
+ maxFpsOptions.forEach(option=>{const active=Number(option.dataset.maxFps)===next;option.classList.toggle('active',active);option.setAttribute('aria-pressed',String(active))});
+}
+maxFpsOptions.forEach(option=>option.addEventListener('click',()=>applyMaxFps(option.dataset.maxFps)));
+applyMaxFps(settings.maxFps);
+function bindRange(id,key,out,suffix=''){let el=document.getElementById(id),o=document.getElementById(out);el.addEventListener('input',()=>{settings[key]=Number(el.value);if(key==='cameraFov'){settings.cameraFov=Math.max(15,Math.min(115,settings.cameraFov));applyFov();updateChunks(performance.now(),true)}if(key==='resolution'){resolutionPercent=100;settings.resolution=100;renderScale=Math.max(.1,Math.min(2,devicePixelRatio));renderer.setPixelRatio(renderScale);renderer.setSize(innerWidth,innerHeight,false);el.value='100';o.value='100%';return}o.value=settings[key].toFixed(key==='cameraFov'||key==='arrowTurn'?2:0)+suffix;if(key==='render')updateChunks()})}
+function bindCheck(id,key){document.getElementById(id).addEventListener('change',e=>settings[key]=e.target.checked)}
+function applyStartupCameraSettings(){
+ settings.cameraFov=55;applyFov();
+ // View zoom is permanently locked at 1x; only the FOV control changes the view.
+ isoCamera.zoom=1;isoCamera.updateProjectionMatrix();
+ cameraDistance=24*CAMERA_DISTANCE_SCALE;
+ updateCamera();
+}
+applyStartupCameraSettings();
+let outlineRebuildQueue=[],outlineRebuildPending=false;function rebuildLoadedChunks(){outlineRebuildQueue=[...loaded.keys()];outlineRebuildPending=true}function processOutlineRebuildQueue(){if(!outlineRebuildPending)return;const id=outlineRebuildQueue.shift();if(id){const oldMesh=loaded.get(id);if(oldMesh){const [cx,cz]=id.split(',').map(Number);const fresh=build(cx,cz);showChunkMesh(id,fresh);disposeChunkMesh(oldMesh)}}if(!outlineRebuildQueue.length)outlineRebuildPending=false}
+document.querySelectorAll('[data-selection-mode]').forEach(button=>button.addEventListener('click',()=>{settings.selectionMode=button.dataset.selectionMode;document.querySelectorAll('[data-selection-mode]').forEach(option=>{const active=option===button;option.classList.toggle('active',active);option.setAttribute('aria-pressed',String(active))});applySelectionStyle()}));
+document.querySelectorAll('[data-highlight-color]').forEach(button=>button.addEventListener('click',()=>{settings.highlightColor=button.dataset.highlightColor;document.querySelectorAll('[data-highlight-color]').forEach(option=>{const active=option===button;option.classList.toggle('active',active);option.setAttribute('aria-pressed',String(active))});applySelectionStyle()}));
+document.querySelectorAll('[data-outline-color]').forEach(button=>button.addEventListener('click',()=>{
+ settings.outlineColor=button.dataset.outlineColor==='white'?'#ffffff':'#000000';
+ document.querySelectorAll('[data-outline-color]').forEach(option=>{const active=option===button;option.classList.toggle('active',active);option.setAttribute('aria-pressed',String(active))});
+ applySelectionStyle();
+}));
+document.getElementById('highlightOpacity').addEventListener('input',e=>{settings.highlightOpacity=Number(e.target.value);document.getElementById('highlightOpacityVal').value=Math.round(settings.highlightOpacity*100)+'%';applySelectionStyle()});
+document.getElementById('miningRadius').addEventListener('input',e=>{settings.miningRadius=Number(e.target.value);document.getElementById('miningRadiusVal').value=settings.miningRadius+' blocks';miningUniforms.uCaveRadius.value=settings.miningRadius});
+document.getElementById('miningHeight').addEventListener('input',e=>{settings.miningHeight=Number(e.target.value);document.getElementById('miningHeightVal').value=settings.miningHeight+' blocks';miningUniforms.uCaveHeight.value=settings.miningHeight});
+document.getElementById('cursorSize').addEventListener('input',e=>{const size=Number(e.target.value);document.documentElement.style.setProperty('--cursor-size',size+'px');document.getElementById('cursorSizeVal').value=size+' px'});document.documentElement.style.setProperty('--cursor-size',document.getElementById('cursorSize').value+'px');document.getElementById('outlineWidth').addEventListener('input',e=>{settings.outlineWidth=Number(e.target.value);document.getElementById('outlineWidthVal').value=settings.outlineWidth.toFixed(3)});document.getElementById('selectionWidth').addEventListener('input',e=>{settings.selectionWidth=Number(e.target.value);document.getElementById('selectionWidthVal').value=settings.selectionWidth.toFixed(3);updateSelectionThickness()});document.getElementById('outlineWidth').addEventListener('change',rebuildLoadedChunks);bindRange('cameraFov','cameraFov','cameraFovVal','°');bindRange('arrowTurn','arrowTurn','arrowTurnVal','×');bindRange('speed','speed','speedVal');bindRange('chunkSpeed','chunkSpeed','chunkSpeedVal','');document.getElementById('resolution').value=String(settings.resolution);document.getElementById('resolutionVal').value=settings.resolution+'%';bindRange('resolution','resolution','resolutionVal','%');
+document.addEventListener('keyup',e=>keys[e.code]=false);
+renderer.domElement.addEventListener('pointerdown',e=>{
+ if(settingsOpen||!gameStarted)return;
+ updateMouseNDC(e);
+ const cross=document.querySelector("#cross");cross.style.left=e.clientX+"px";cross.style.top=e.clientY+"px";
+ if(e.pointerType==="mouse"){
+  e.preventDefault();
+  if(e.button===0){isMiningHeld=true;edit(false);nextHoldMineAt=performance.now()+260}
+  else if(e.button===2)edit(true);
+  return;
+ }
+ dragging=true;dragMoved=false;lastPointerX=e.clientX;lastPointerY=e.clientY;
+ renderer.domElement.setPointerCapture(e.pointerId);
+});
+renderer.domElement.addEventListener('pointermove',e=>{
+ updateMouseNDC(e);const cross=document.querySelector('#cross');cross.style.left=e.clientX+'px';cross.style.top=e.clientY+'px';
+});
+renderer.domElement.addEventListener('pointerup',e=>{
+ updateMouseNDC(e);if(e.button===0)isMiningHeld=false;if(!dragging)return;dragging=false;
+ if(!dragMoved&&!settingsOpen&&e.pointerType!=="mouse")edit(false);
+});
+renderer.domElement.addEventListener('pointercancel',()=>{dragging=false;isMiningHeld=false});
+addEventListener('blur',()=>{isMiningHeld=false});
+renderer.domElement.addEventListener('contextmenu',e=>e.preventDefault());
+// Shared voxel-world collision and support queries. Terrain and edits use the same block() data.
+function playerCollidesAt(px,py,pz){
+ const eps=1e-5,minX=Math.floor(px-PLAYER_RADIUS),maxX=Math.floor(px+PLAYER_RADIUS-eps);
+ const minY=Math.floor(py-PLAYER_BOTTOM+eps),maxY=Math.floor(py+PLAYER_TOP-eps);
+ const minZ=Math.floor(pz-PLAYER_RADIUS),maxZ=Math.floor(pz+PLAYER_RADIUS-eps);
+ for(let x=minX;x<=maxX;x++)for(let y=minY;y<=maxY;y++)for(let z=minZ;z<=maxZ;z++){
+  if(block(x,y,z)!==null)return true;
+ }
+ return false;
+}
+function groundTopAt(px,pz,maxSupportY){
+ let top=MIN_Y;
+ const r=PLAYER_RADIUS*.82;
+ const capped=typeof maxSupportY==='number'&&Number.isFinite(maxSupportY);
+ const maxBlockY=capped?Math.floor(maxSupportY-1e-4):MAX;
+ for(const [ox,oz] of groundProbeOffsets){
+  const sx=ox*r,sz=oz*r;
+  const x=Math.floor(px+sx),z=Math.floor(pz+sz);
+  let y=Math.min(MAX,Math.max(height(x,z),columnEditTops.get(x+','+z)??MIN_Y-1));
+  if(capped)y=Math.min(y,maxBlockY);
+  while(y>=MIN_Y&&block(x,y,z)===null)y--;
+  if(y>=MIN_Y)top=Math.max(top,y+1);
+ }
+ return top;
+}
+function cachedGroundTopAt(px,pz,maxSupportY){
+ const r=PLAYER_RADIUS*.82;
+ const capKey=typeof maxSupportY==='number'&&Number.isFinite(maxSupportY)?Math.floor(maxSupportY-1e-4):'sky';
+ const signature=capKey+':'+groundProbeOffsets.map(([ox,oz])=>Math.floor(px+ox*r)+','+Math.floor(pz+oz*r)).join(';');
+ if(groundProbeDirty||signature!==groundProbeSignature){
+  cachedGroundTop=groundTopAt(px,pz,maxSupportY);groundProbeSignature=signature;groundProbeDirty=false;
+ }
+ return cachedGroundTop;
+}
+const forwardVec=new THREE.Vector3(),rightVec=new THREE.Vector3(),moveVec=new THREE.Vector3();
+function updatePlayer(dt){
+ const forward=forwardVec.set(-Math.sin(yaw),0,-Math.cos(yaw));
+ const right=rightVec.set(Math.cos(yaw),0,-Math.sin(yaw));
+ const move=moveVec.set(0,0,0);
+ if(keys.KeyW)move.add(forward);if(keys.KeyS)move.sub(forward);if(keys.KeyD)move.add(right);if(keys.KeyA)move.sub(right);
+ if(move.lengthSq()){
+  playerTargetFacingYaw=Math.atan2(move.x,move.z);
+  const stepDist=(fly?settings.speed*2:settings.speed)*dt;
+  move.normalize().multiplyScalar(stepDist);
+ }
+ const nx=player.x+move.x,nz=player.z+move.z;
+ const prevX=player.x,prevZ=player.z;
+ // Resolve horizontal movement independently against the exact edited voxel world.
+ if(move.x!==0&&!playerCollidesAt(nx,player.y,player.z))player.x=nx;
+ if(move.z!==0&&!playerCollidesAt(player.x,player.y,nz))player.z=nz;
+ playerMoveSpeed=dt>0?Math.hypot(player.x-prevX,player.z-prevZ)/dt:0;
+ const facingDelta=Math.atan2(Math.sin(playerTargetFacingYaw-playerFacingYaw),Math.cos(playerTargetFacingYaw-playerFacingYaw));
+ playerFacingYaw+=facingDelta*(1-Math.exp(-14*Math.min(dt,.05)));
+ if(fly){
+  let vertical=(keys.Space?1:0)-((keys.ShiftLeft||keys.ShiftRight)?1:0);
+  if(vertical!==0){
+   const ny=player.y+vertical*settings.speed*2*dt;
+   if(!playerCollidesAt(player.x,ny,player.z))player.y=ny;
+  }
+  vy=0;grounded=false;
+  return;
+ }
+ if(keys.Space&&grounded){vy=8;grounded=false}
+ vy-=22*dt;
+ const prevFeet=player.y-PLAYER_BOTTOM;
+ const ny=player.y+vy*dt,ground=cachedGroundTopAt(player.x,player.z,prevFeet+.08)+PLAYER_BOTTOM;
+ if(vy<=0&&ny<=ground){player.y=ground;vy=0;grounded=true}
+ else if(vy>0&&!playerCollidesAt(player.x,ny,player.z)){player.y=ny;grounded=false}
+ else if(vy>0){vy=0;grounded=false}
+ else {player.y=ny;grounded=false}
+}
+let last=performance.now(),lastRenderedFrame=0,fpsStart=last,fpsFrames=0,fps=0,lastStatsUpdate=0;function frame(now){const frameInterval=settings.maxFps>0?1000/settings.maxFps:0;if(frameInterval&&lastRenderedFrame&&now-lastRenderedFrame+0.25<frameInterval){requestAnimationFrame(frame);return}let dt=Math.min((now-last)/1000,.05);last=now;lastRenderedFrame=now;if(gameStarted){updatePlayer(dt);if(isMiningHeld&&!settingsOpen&&now>=nextHoldMineAt){edit(false);nextHoldMineAt=now+170}}else playerMoveSpeed=0;updateBreakParticles(dt);if(playerModel)playerModel.update(dt,playerMoveSpeed,grounded,fly);smoothArrowCamera(dt);updateCamera();updateChunks(now);processChunkQueue();if(!gameReady){
+ // Load a small 5x5 player core first; visible terrain streams in while playing.
+ const total=25;
+ let ready=0;
+ const cx=Math.floor(player.x/CH),cz=Math.floor(player.z/CH);
+ for(let dx=-2;dx<=2;dx++)for(let dz=-2;dz<=2;dz++)if(loaded.has((cx+dx)+','+(cz+dz)))ready++;
+ const pct=Math.floor(ready/total*100);
+ loadStatus.textContent='Loading world… '+pct+'% ('+ready+'/'+total+' chunks)';
+ if(ready===total){gameReady=true;loadStatus.textContent='World ready';playButton.disabled=false;playButton.textContent='PLAY GAME'}
+}processOutlineRebuildQueue();if(gameStarted)updateSelection(now);fpsFrames++;if(now-fpsStart>=500){fps=Math.round(fpsFrames*1000/(now-fpsStart));fpsFrames=0;fpsStart=now;}if(now-lastStatsUpdate>=100){lastStatsUpdate=now;stats.textContent='XYZ '+player.x.toFixed(1)+' / '+player.y.toFixed(1)+' / '+player.z.toFixed(1)+' · FPS '+fps}renderer.render(scene,camera);requestAnimationFrame(frame)}player.y=groundTopAt(0,0)+PLAYER_BOTTOM;updateCamera();updateChunks();requestAnimationFrame(frame);
+addEventListener('resize',()=>{applyFov();renderer.setPixelRatio(renderScale);renderer.setSize(innerWidth,innerHeight)});

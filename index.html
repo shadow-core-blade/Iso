@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+  <title>Voxel Wilds — iSO Adventure</title>
+  <meta name="description" content="A browser-based isometric voxel adventure game.">
+  <meta property="og:title" content="Voxel Wilds — iSO Adventure">
+  <meta property="og:description" content="A browser-based isometric voxel adventure game.">
+  <meta property="og:type" content="website">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="stylesheet" href="css/base.css">
+  <link rel="stylesheet" href="css/hud.css">
+  <link rel="stylesheet" href="css/settings.css">
+</head>
+<body>
+  <div id="hud"><span id="stats">XYZ 0 / 0 / 0 · FPS --</span><button id="miningToggleBtn" type="button" aria-pressed="false" title="Toggle Mining Cave View (M)">Mining (M): OFF</button></div>
+  <div id="settings">
+    <h2>World settings</h2>
+    <label>FOV <input id="cameraFov" type="range" min="15" max="115" step="1" value="55"><output id="cameraFovVal">55°</output></label>
+    <label>Arrow turn <input id="arrowTurn" type="range" min="0.25" max="3" step="0.05" value="1"><output id="arrowTurnVal">1.00×</output></label>
+    <label>Player speed <input id="speed" type="range" min="2" max="14" step=".5" value="6"><output id="speedVal">6</output></label>
+    <label>Chunk loading speed (chunks/frame) <input id="chunkSpeed" type="range" min="1" max="20" step="1" value="20"><output id="chunkSpeedVal">20</output></label>
+    <label>Cursor size <input id="cursorSize" type="range" min="6" max="32" step="1" value="12"><output id="cursorSizeVal">12 px</output></label>
+    <label>Resolution <input id="resolution" type="range" min="25" max="100" step="1" value="100"><output id="resolutionVal">100%</output></label>
+    <div class="fps-options" role="group" aria-label="Maximum FPS limit"><span>Max FPS limit</span><div><button type="button" class="fps-option active" data-max-fps="0" aria-pressed="true">Unlimited</button><button type="button" class="fps-option" data-max-fps="30" aria-pressed="false">30 FPS</button><button type="button" class="fps-option" data-max-fps="60" aria-pressed="false">60 FPS</button></div></div>
+    <label>Terrain outline thickness <input id="outlineWidth" type="range" min="0.01" max="0.3" step="0.01" value="0.08"><output id="outlineWidthVal">0.08</output></label>
+    <label>Cave view radius <input id="miningRadius" type="range" min="3" max="20" step="1" value="8"><output id="miningRadiusVal">8 blocks</output></label>
+    <label>Cave wall height <input id="miningHeight" type="range" min="0" max="8" step="1" value="4"><output id="miningHeightVal">4 blocks</output></label>
+    <div class="selection-options" role="group" aria-label="Block selection style"><button type="button" class="selection-option active" data-selection-mode="outline" aria-pressed="true">Outline</button><button type="button" class="selection-option" data-selection-mode="highlight" aria-pressed="false">Highlight</button><button type="button" class="selection-option" data-selection-mode="both" aria-pressed="false">Outline + Highlight</button></div>
+    <label>Highlight opacity <input id="highlightOpacity" type="range" min="0.05" max="0.85" step="0.05" value="0.35"><output id="highlightOpacityVal">35%</output></label>
+    <div class="selection-colours" role="group" aria-label="Highlight colour"><span>Highlight colour</span><button type="button" class="selection-colour active" data-highlight-color="black" aria-pressed="true">Black</button><button type="button" class="selection-colour" data-highlight-color="white" aria-pressed="false">White</button></div>
+    <div class="selection-colours outline-colours" role="group" aria-label="Outline selection colour"><span>Outline colour</span><button type="button" class="selection-colour active" data-outline-color="black" aria-pressed="true">Black</button><button type="button" class="selection-colour" data-outline-color="white" aria-pressed="false">White</button></div>
+    <label>Block selection thickness <input id="selectionWidth" type="range" min="0.01" max="0.12" step="0.005" value="0.025"><output id="selectionWidthVal">0.025</output></label>
+    <button id="closeSettings">Resume game (P)</button>
+  </div>
+  <div id="cross"></div>
+  <div id="msg">Click PLAY · M: Cave View</div>
+  <div id="start"><div id="startPanel"><div id="loadStatus">Preparing world… 0%</div><button id="play" type="button" disabled>Loading world…</button></div></div>
+  <script type="module" src="game.js"></script>
+</body>
+</html>

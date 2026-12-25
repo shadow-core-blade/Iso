@@ -1,0 +1,14 @@
+*{box-sizing:border-box}
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#26292e;color:#d8dde4;font:14px system-ui,sans-serif}
+canvas{display:block}
+#cross{--cursor-size:12px;position:fixed;left:50%;top:50%;width:var(--cursor-size);height:var(--cursor-size);transform:translate(-50%,-50%);pointer-events:none;display:none;z-index:4}
+#cross:before,#cross:after{content:"";position:absolute;background:#000;box-shadow:0 0 1px #fff8}
+#cross:before{width:84%;height:16%;left:8%;top:42%}
+#cross:after{height:84%;width:16%;left:42%;top:8%}
+body.game-active canvas{cursor:none}
+#start{position:fixed;inset:0;display:grid;place-items:center;background:#1a1d22b8;z-index:6}
+#startPanel{display:grid;gap:14px;justify-items:center;min-width:min(280px,80vw);padding:24px;border:1px solid #ffffff30;border-radius:16px;background:#23272ff2;color:#e5e9f0;box-shadow:0 14px 50px #000a}
+#loadStatus{font-size:15px;text-align:center}
+#start button{padding:14px 24px;border:1px solid #ffffff55;border-radius:12px;background:#2f7a5f;color:white;font-weight:700;font-size:16px;min-width:180px;cursor:pointer}
+#start button:disabled{opacity:.7;background:#48525e;cursor:default}
+#msg{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);padding:6px 12px;background:rgba(24,27,32,.86);border:1px solid #ffffff22;border-radius:8px;font-size:12px;color:#e2e6ec;pointer-events:none;white-space:nowrap;z-index:3}
