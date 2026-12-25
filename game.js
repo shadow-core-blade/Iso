@@ -2,25 +2,31 @@ import * as THREE from 'three';
 import {settings} from './js/settings.js';
 import {hash,smooth,noise,height,biome} from './js/terrain.js';
 import {loadPlayerModel} from './js/player-model.js';
-const scene=new THREE.Scene();scene.background=new THREE.Color(0x26292e);scene.fog=null;
+const scene=new THREE.Scene();scene.background=null;scene.fog=null;
 // Keep gameplay coordinates unchanged while rendering every world unit at half size.
 const worldRoot=new THREE.Group();worldRoot.scale.setScalar(1);scene.add(worldRoot);
 // Keep terrain inside the camera depth range while the player flies high.
 const isoCamera=new THREE.OrthographicCamera(-18*innerWidth/innerHeight,18*innerWidth/innerHeight,18,-18,.1,2000);
 const camera=isoCamera;
 let cameraYaw=Math.PI/4,cameraPitch=.82,cameraTargetYaw=cameraYaw,cameraTargetPitch=cameraPitch,cameraDistance=12,dragging=false,dragMoved=false;
-const renderer=new THREE.WebGLRenderer({antialias:false,powerPreference:'high-performance'});
-let resolutionPercent=100;let renderScale=Math.max(.1,Math.min(2,devicePixelRatio));settings.resolution=100;renderer.setPixelRatio(Math.max(.1,Math.min(2,devicePixelRatio)));renderer.setSize(innerWidth,innerHeight);renderer.outputColorSpace=THREE.SRGBColorSpace;renderer.shadowMap.enabled=false;isoCamera.zoom=1;isoCamera.updateProjectionMatrix();document.body.appendChild(renderer.domElement);
+const renderer=new THREE.WebGLRenderer({antialias:false,alpha:true,powerPreference:'high-performance'});
+renderer.setClearColor(0x000000,0);
+let resolutionPercent=Math.max(25,Math.min(100,Number(settings.resolution)||100));
+let renderScale=Math.max(.1,Math.min(2,(window.devicePixelRatio||1)*(resolutionPercent/100)));
+function applyResolution(){
+ resolutionPercent=Math.max(25,Math.min(100,Number(settings.resolution)||100));
+ settings.resolution=resolutionPercent;
+ const baseDpr=Math.max(.1,Math.min(2,window.devicePixelRatio||1));
+ renderScale=baseDpr*(resolutionPercent/100);
+ renderer.setPixelRatio(renderScale);
+ renderer.setSize(window.innerWidth,window.innerHeight,true);
+}
+applyResolution();
+renderer.outputColorSpace=THREE.SRGBColorSpace;renderer.shadowMap.enabled=false;isoCamera.zoom=1;isoCamera.updateProjectionMatrix();document.body.appendChild(renderer.domElement);
 const hemiLight=new THREE.HemisphereLight(0xd9efff,0x586344,1.8);scene.add(hemiLight);
 const sun=new THREE.DirectionalLight(0xfff1d2,1.65);sun.position.set(-35,65,25);sun.castShadow=false;sun.shadow.mapSize.set(512,512);sun.shadow.camera.left=-42;sun.shadow.camera.right=42;sun.shadow.camera.top=42;sun.shadow.camera.bottom=-42;sun.shadow.bias=-0.00035;scene.add(sun);
-const MAX_TORCHES=8;
-const torchLights=Array.from({length:MAX_TORCHES},()=>{const l=new THREE.PointLight(0xffb55a,0,12,1.8);scene.add(l);return l});
-const torchGroup=new THREE.Group();worldRoot.add(torchGroup);
-const torches=[];
-const torchStickGeo=new THREE.BoxGeometry(.13,.56,.13);
-const torchStickMat=new THREE.MeshLambertMaterial({color:0x6e4726});
-const torchFlameGeo=new THREE.BoxGeometry(.18,.18,.18);
-const torchFlameMat=new THREE.MeshBasicMaterial({color:0xffcf6e});
+const playerLight=new THREE.PointLight(0xffb55a,0,14,1.7);scene.add(playerLight);
+let playerLightOn=false;
 const miningUniforms={
  uMiningActive:{value:0},
  uPlayerWorld:{value:new THREE.Vector3(0,0,0)},
@@ -34,8 +40,8 @@ const miningUniforms={
  uSunColor:{value:new THREE.Color(0xfff1d2).multiplyScalar(1.65/Math.PI)},
  uSunDir:{value:new THREE.Vector3(-35,65,25).normalize()},
  uOutlineColor:{value:new THREE.Color(0x101510)},
- uTorchPos:{value:Array.from({length:MAX_TORCHES},()=>new THREE.Vector3())},
- uTorchIntensity:{value:new Float32Array(MAX_TORCHES)}
+ uPlayerLightPos:{value:new THREE.Vector3(0,0,0)},
+ uPlayerLightIntensity:{value:0}
 };
 let miningMode=false;
 const camHorizVec=new THREE.Vector2();
@@ -81,30 +87,25 @@ uniform vec3 uHemiSky;
 uniform vec3 uHemiGround;
 uniform vec3 uSunColor;
 uniform vec3 uSunDir;
-uniform vec3 uTorchPos[${MAX_TORCHES}];
-uniform float uTorchIntensity[${MAX_TORCHES}];
+uniform vec3 uPlayerLightPos;
+uniform float uPlayerLightIntensity;
 varying vec3 vColor;
 varying vec3 vNormalDir;
 varying vec3 vWorldPos;
 varying float vSkyLight;
 
-float computeTorchFactor(vec3 worldPos, vec3 n) {
- float total = 0.0;
- for (int i = 0; i < ${MAX_TORCHES}; i++) {
-  float inten = uTorchIntensity[i];
-  if (inten <= 0.001) continue;
-  vec3 toLight = uTorchPos[i] - worldPos;
-  float distSq = dot(toLight, toLight);
-  if (distSq > 144.0) continue;
-  float dist = sqrt(max(distSq, 0.0001));
-  vec3 lDir = toLight / dist;
-  float atten = inten / (1.0 + distSq * 0.22);
-  float rangeFade = clamp(1.0 - dist / 12.0, 0.0, 1.0);
-  rangeFade *= rangeFade;
-  float lambert = max(dot(n, lDir), 0.16);
-  total += atten * rangeFade * lambert * 2.2;
- }
- return total;
+float computePlayerLightFactor(vec3 worldPos, vec3 n) {
+ if (uPlayerLightIntensity <= 0.001) return 0.0;
+ vec3 toLight = uPlayerLightPos - worldPos;
+ float distSq = dot(toLight, toLight);
+ if (distSq > 169.0) return 0.0;
+ float dist = sqrt(max(distSq, 0.0001));
+ vec3 lDir = toLight / dist;
+ float atten = uPlayerLightIntensity / (1.0 + distSq * 0.18);
+ float rangeFade = clamp(1.0 - dist / 13.0, 0.0, 1.0);
+ rangeFade *= rangeFade;
+ float lambert = max(dot(n, lDir), 0.22);
+ return atten * rangeFade * lambert * 2.4;
 }
 
 vec3 computeVoxelLight(vec3 baseCol, vec3 worldNormal, vec3 worldPos, float skyLight) {
@@ -114,9 +115,9 @@ vec3 computeVoxelLight(vec3 baseCol, vec3 worldNormal, vec3 worldPos, float skyL
  vec3 indirect = mix(uHemiGround, uHemiSky, hemiMix);
  vec3 direct = uSunColor * max(dot(n, uSunDir), 0.0);
  vec3 skyLighting = (indirect + direct) * skyLight;
- float torchAmt = computeTorchFactor(worldPos, n);
- vec3 torchLighting = vec3(1.0, 0.72, 0.36) * torchAmt;
- return baseCol * (skyLighting + torchLighting);
+ float localAmt = computePlayerLightFactor(worldPos, n);
+ vec3 localLighting = vec3(1.0, 0.78, 0.44) * localAmt;
+ return baseCol * (skyLighting + localLighting);
 }
 `;
 const mat=new THREE.ShaderMaterial({
@@ -160,8 +161,8 @@ void main() {
  fragmentShader:`
 ${caveCutHelpers}
 uniform vec3 uOutlineColor;
-uniform vec3 uTorchPos[${MAX_TORCHES}];
-uniform float uTorchIntensity[${MAX_TORCHES}];
+uniform vec3 uPlayerLightPos;
+uniform float uPlayerLightIntensity;
 varying vec3 vWorldPos;
 varying float vSkyLight;
 void main() {
@@ -169,14 +170,13 @@ void main() {
   discard;
  }
  float lightAmt = vSkyLight;
- for (int i = 0; i < ${MAX_TORCHES}; i++) {
-  float inten = uTorchIntensity[i];
-  if (inten <= 0.001) continue;
-  float distSq = dot(uTorchPos[i] - vWorldPos, uTorchPos[i] - vWorldPos);
-  if (distSq > 144.0) continue;
-  float dist = sqrt(max(distSq, 0.0001));
-  float fade = clamp(1.0 - dist / 12.0, 0.0, 1.0);
-  lightAmt += inten * fade * fade / (1.0 + distSq * 0.22);
+ if (uPlayerLightIntensity > 0.001) {
+  float distSq = dot(uPlayerLightPos - vWorldPos, uPlayerLightPos - vWorldPos);
+  if (distSq < 169.0) {
+   float dist = sqrt(max(distSq, 0.0001));
+   float fade = clamp(1.0 - dist / 13.0, 0.0, 1.0);
+   lightAmt += uPlayerLightIntensity * fade * fade / (1.0 + distSq * 0.18);
+  }
  }
  gl_FragColor = vec4(uOutlineColor * clamp(lightAmt, 0.0, 1.0), 1.0);
  #include <colorspace_fragment>
@@ -1040,65 +1040,22 @@ function updateLightingSystem(dt,nowSec){
  smoothPlayerSky+=(targetSky-smoothPlayerSky)*(1-Math.exp(-8*Math.min(dt,.05)));
  hemiLight.intensity=1.8*smoothPlayerSky;
  sun.intensity=1.65*smoothPlayerSky;
- const sorted=torches.length>MAX_TORCHES
-  ?torches.slice().sort((a,b)=>((a.x-player.x)**2+(a.y-player.y)**2+(a.z-player.z)**2)-((b.x-player.x)**2+(b.y-player.y)**2+(b.z-player.z)**2))
-  :torches;
- let nearestTorchGlow=0;
- for(let i=0;i<MAX_TORCHES;i++){
-  const t=sorted[i];
-  if(t){
-   const flicker=.93+.07*Math.sin(nowSec*9.2+i*2.17);
-   const inten=1.25*flicker;
-   miningUniforms.uTorchPos.value[i].set(t.x+.5,t.y+.65,t.z+.5);
-   miningUniforms.uTorchIntensity.value[i]=inten;
-   torchLights[i].position.set(t.x+.5,t.y+.75,t.z+.5);
-   torchLights[i].intensity=2.6*flicker;
-   const d2=(t.x+.5-player.x)**2+(t.y+.65-player.y)**2+(t.z+.5-player.z)**2;
-   nearestTorchGlow=Math.max(nearestTorchGlow,Math.max(0,1-Math.sqrt(d2)/10));
-  }else{
-   miningUniforms.uTorchIntensity.value[i]=0;
-   torchLights[i].intensity=0;
-  }
+ if(playerLightOn){
+  const flicker=.95+.05*Math.sin(nowSec*7.5);
+  const lx=player.x,ly=player.y+.35,lz=player.z;
+  miningUniforms.uPlayerLightPos.value.set(lx,ly,lz);
+  miningUniforms.uPlayerLightIntensity.value=1.35*flicker;
+  playerLight.position.set(lx,ly+.2,lz);
+  playerLight.intensity=2.8*flicker;
+  shadow.material.opacity=.34;
+ }else{
+  miningUniforms.uPlayerLightIntensity.value=0;
+  playerLight.intensity=0;
+  shadow.material.opacity=.34*smoothPlayerSky;
  }
- shadow.material.opacity=.34*Math.min(1,Math.max(smoothPlayerSky,nearestTorchGlow));
 }
-function addTorchAt(x,y,z){
- const k=key(x,y,z);
- if(torches.some(t=>t.key===k))return false;
- const g=new THREE.Group();
- const stick=new THREE.Mesh(torchStickGeo,torchStickMat);stick.position.set(x+.5,y+.28,z+.5);
- const flame=new THREE.Mesh(torchFlameGeo,torchFlameMat);flame.position.set(x+.5,y+.62,z+.5);
- g.add(stick,flame);g.renderOrder=2;
- torchGroup.add(g);
- torches.push({x,y,z,key:k,mesh:g});
- return true;
-}
-function removeTorchAt(x,y,z){
- const k=key(x,y,z);
- const idx=torches.findIndex(t=>t.key===k);
- if(idx<0)return false;
- torchGroup.remove(torches[idx].mesh);
- torches.splice(idx,1);
- return true;
-}
-function toggleTorch(){
- refreshTarget();
- if(selected){
-  const p=selected.point,n=selected.face.normal;
-  const tx=Math.floor(p.x+n.x*.501),ty=Math.floor(p.y+n.y*.501),tz=Math.floor(p.z+n.z*.501);
-  if(ty>=MIN_Y&&ty<=MAX){
-   if(!removeTorchAt(tx,ty,tz)&&block(tx,ty,tz)===null){
-    addTorchAt(tx,ty,tz);
-    if(playerModel)playerModel.triggerSwing();
-   }
-   return;
-  }
- }
- const px=Math.floor(player.x),py=Math.floor(player.y-PLAYER_BOTTOM+.1),pz=Math.floor(player.z);
- if(!removeTorchAt(px,py,pz)&&block(px,py,pz)===null){
-  addTorchAt(px,py,pz);
-  if(playerModel)playerModel.triggerSwing();
- }
+function togglePlayerLight(){
+ playerLightOn=!playerLightOn;
 }
 function blockOverlapsPlayer(x,y,z){
  const r=.16,bodyBottom=player.y-1.25,bodyTop=player.y+.25;
@@ -1113,14 +1070,12 @@ function edit(place){
  if(y<MIN_Y||y>MAX)return;
  if(place){
   if(block(x,y,z)!==null||blockOverlapsPlayer(x,y,z))return;
-  removeTorchAt(x,y,z);
   setBlockEdit(x,y,z,'stone');
  }else{
   const prevType=block(x,y,z);
   if(prevType===null)return;
   if(y<=MIN_Y)return;
   setBlockEdit(x,y,z,null);
-  removeTorchAt(x,y+1,z);
   spawnBreakParticles(x,y,z,prevType);
  }
  refreshEditedColumnTop(x,z);
@@ -1140,7 +1095,7 @@ function toggleFly(){if(fly)disableFly();else enableFly()}
 document.addEventListener('keydown',e=>{
  if(e.code==='KeyP'&&!e.repeat){e.preventDefault();toggleSettings();return}
  if(e.code==='KeyM'&&!e.repeat){e.preventDefault();toggleMiningMode();return}
- if(e.code==='KeyL'&&!e.repeat){e.preventDefault();if(gameStarted&&!settingsOpen)toggleTorch();return}
+ if(e.code==='KeyL'&&!e.repeat){e.preventDefault();togglePlayerLight();return}
  if(e.code==='KeyG'&&!e.repeat){e.preventDefault();toggleFly()}
  if(e.code.startsWith("Arrow")){
   e.preventDefault();
@@ -1164,7 +1119,7 @@ function applyMaxFps(value){
 }
 maxFpsOptions.forEach(option=>option.addEventListener('click',()=>applyMaxFps(option.dataset.maxFps)));
 applyMaxFps(settings.maxFps);
-function bindRange(id,key,out,suffix=''){let el=document.getElementById(id),o=document.getElementById(out);el.addEventListener('input',()=>{settings[key]=Number(el.value);if(key==='cameraFov'){settings.cameraFov=Math.max(15,Math.min(115,settings.cameraFov));applyFov();updateChunks(performance.now(),true)}if(key==='resolution'){resolutionPercent=100;settings.resolution=100;renderScale=Math.max(.1,Math.min(2,devicePixelRatio));renderer.setPixelRatio(renderScale);renderer.setSize(innerWidth,innerHeight,false);el.value='100';o.value='100%';return}o.value=settings[key].toFixed(key==='cameraFov'||key==='arrowTurn'?2:0)+suffix;if(key==='render')updateChunks()})}
+function bindRange(id,key,out,suffix=''){let el=document.getElementById(id),o=document.getElementById(out);el.addEventListener('input',()=>{settings[key]=Number(el.value);if(key==='cameraFov'){settings.cameraFov=Math.max(15,Math.min(115,settings.cameraFov));applyFov();updateChunks(performance.now(),true)}if(key==='resolution'){applyResolution();o.value=resolutionPercent+'%';return}o.value=settings[key].toFixed(key==='cameraFov'||key==='arrowTurn'?2:0)+suffix;if(key==='render')updateChunks()})}
 function bindCheck(id,key){document.getElementById(id).addEventListener('change',e=>settings[key]=e.target.checked)}
 function applyStartupCameraSettings(){
  settings.cameraFov=55;applyFov();
@@ -1291,4 +1246,4 @@ let last=performance.now(),lastRenderedFrame=0,fpsStart=last,fpsFrames=0,fps=0,l
  loadStatus.textContent='Loading world… '+pct+'% ('+ready+'/'+total+' chunks)';
  if(ready===total){gameReady=true;loadStatus.textContent='World ready';playButton.disabled=false;playButton.textContent='PLAY GAME'}
 }processOutlineRebuildQueue();if(gameStarted)updateSelection(now);fpsFrames++;if(now-fpsStart>=500){fps=Math.round(fpsFrames*1000/(now-fpsStart));fpsFrames=0;fpsStart=now;}if(now-lastStatsUpdate>=100){lastStatsUpdate=now;stats.textContent='XYZ '+player.x.toFixed(1)+' / '+player.y.toFixed(1)+' / '+player.z.toFixed(1)+' · FPS '+fps}renderer.render(scene,camera);requestAnimationFrame(frame)}player.y=groundTopAt(0,0)+PLAYER_BOTTOM;updateCamera();updateChunks();requestAnimationFrame(frame);
-addEventListener('resize',()=>{applyFov();renderer.setPixelRatio(renderScale);renderer.setSize(innerWidth,innerHeight)});
+addEventListener('resize',()=>{applyFov();applyResolution()});
