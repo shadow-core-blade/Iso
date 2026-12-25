@@ -1,11 +1,18 @@
 *{box-sizing:border-box}
-html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent;color:#d8dde4;font:14px system-ui,sans-serif}
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#1e1e1e;color:#d8dde4;font:14px system-ui,sans-serif}
 canvas{display:block;width:100%;height:100%}
-#cross{--cursor-size:12px;position:fixed;left:50%;top:50%;width:var(--cursor-size);height:var(--cursor-size);transform:translate(-50%,-50%);pointer-events:none;display:none;z-index:4}
-#cross:before,#cross:after{content:"";position:absolute;background:#000}
-#cross.on-dark:before,#cross.on-dark:after{background:#fff}
-#cross:before{width:84%;height:16%;left:8%;top:42%}
-#cross:after{height:84%;width:16%;left:42%;top:8%}
+:root{--cursor-size:12px;--cursor-outline:1px}
+#cross{position:fixed;left:50%;top:50%;width:var(--cursor-size);height:var(--cursor-size);transform:translate(-50%,-50%);pointer-events:none;display:none;z-index:4}
+#cross span{position:absolute;box-sizing:content-box}
+#cross .ch-o,#cross .cv-o{background:#fff}
+#cross .ch-o{width:calc(84% + var(--cursor-outline) * 2);height:calc(16% + var(--cursor-outline) * 2);left:calc(8% - var(--cursor-outline));top:calc(42% - var(--cursor-outline))}
+#cross .cv-o{height:calc(84% + var(--cursor-outline) * 2);width:calc(16% + var(--cursor-outline) * 2);left:calc(42% - var(--cursor-outline));top:calc(8% - var(--cursor-outline))}
+#cross .ch,#cross .cv{background:#000}
+#cross .ch{width:84%;height:16%;left:8%;top:42%}
+#cross .cv{height:84%;width:16%;left:42%;top:8%}
+#cross.no-outline .ch-o,#cross.no-outline .cv-o{display:none}
+#cross.inverted .ch-o,#cross.inverted .cv-o{background:#000}
+#cross.inverted .ch,#cross.inverted .cv{background:#fff}
 body.game-active canvas{cursor:none}
 #start{position:fixed;inset:0;display:grid;place-items:center;background:#1a1d22b8;z-index:6}
 #startPanel{display:grid;gap:14px;justify-items:center;min-width:min(280px,80vw);padding:24px;border:1px solid transparent;border-radius:16px;background:#23272ff2;color:#e5e9f0;box-shadow:0 14px 50px #000a}

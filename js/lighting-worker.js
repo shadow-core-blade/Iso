@@ -26,7 +26,7 @@ function createSolidSampler(editMap, ox, oy, oz) {
   const hasEdits = editMap.size > 0;
   return (lx, ly, lz) => {
     const wy = oy + ly - LIGHT_R;
-    if (wy < MIN_Y) return false;
+    if (wy < MIN_Y) return true;
     const wx = ox + lx - LIGHT_R;
     const wz = oz + lz - LIGHT_R;
     if (hasEdits) {

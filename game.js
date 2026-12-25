@@ -2,15 +2,15 @@ import * as THREE from 'three';
 import {settings} from './js/settings.js';
 import {hash,smooth,noise,height,biome} from './js/terrain.js';
 import {loadPlayerModel} from './js/player-model.js';
-const scene=new THREE.Scene();scene.background=null;scene.fog=null;
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x1e1e1e);scene.fog=null;
 // Keep gameplay coordinates unchanged while rendering every world unit at half size.
 const worldRoot=new THREE.Group();worldRoot.scale.setScalar(1);scene.add(worldRoot);
 // Keep terrain inside the camera depth range while the player flies high.
 const isoCamera=new THREE.OrthographicCamera(-18*innerWidth/innerHeight,18*innerWidth/innerHeight,18,-18,.1,2000);
 const camera=isoCamera;
 let cameraYaw=Math.PI/4,cameraPitch=.82,cameraTargetYaw=cameraYaw,cameraTargetPitch=cameraPitch,cameraDistance=12,dragging=false,dragMoved=false,lastPointerX=0,lastPointerY=0;
-const renderer=new THREE.WebGLRenderer({antialias:false,alpha:true,powerPreference:'high-performance'});
-renderer.setClearColor(0x000000,0);
+const renderer=new THREE.WebGLRenderer({antialias:false,alpha:false,powerPreference:'high-performance'});
+renderer.setClearColor(0x1e1e1e,1);
 let resolutionPercent=Math.max(25,Math.min(100,Number(settings.resolution)||100));
 let renderScale=Math.max(.1,Math.min(2,(window.devicePixelRatio||1)*(resolutionPercent/100)));
 function applyResolution(){
@@ -50,10 +50,13 @@ const miningUniforms={
  uPlayerLightIntensity:{value:0},
  uLightTex:{value:lightTex},
  uLightOrigin:{value:new THREE.Vector3(0,0,0)},
- uLightReady:{value:0}
+ uLightReady:{value:0},
+ uCaveOccludeActive:{value:0},
+ uToCam:{value:new THREE.Vector3(0.5,0.7,0.5).normalize()},
+ uPlayerCenter:{value:new THREE.Vector3(0,0,0)}
 };
-let miningMode=false;
-const camHorizVec=new THREE.Vector2();
+let miningMode=false,smoothCaveOcclude=0,caveOccludeTarget=0,cachedOccludeKey='';
+const camHorizVec=new THREE.Vector2(),toCamVec=new THREE.Vector3();
 const terrainVertexShader=`
 attribute float aSkyLight;
 varying vec3 vColor;
@@ -77,6 +80,9 @@ uniform vec2 uCamHoriz;
 uniform float uCaveRadius;
 uniform float uCaveHeight;
 uniform float uCaveDepth;
+uniform float uCaveOccludeActive;
+uniform vec3 uToCam;
+uniform vec3 uPlayerCenter;
 
 bool isOutsideCaveSlice(vec3 wp) {
  if (uMiningActive < 0.5) return false;
@@ -90,22 +96,63 @@ bool isOutsideCaveSlice(vec3 wp) {
  }
  return false;
 }
+
+bool isCameraSideOccluded(vec3 wp, vec3 rawNormal) {
+ if (uCaveOccludeActive < 0.5) return false;
+ vec3 nRaw = normalize(rawNormal);
+ vec3 voxel = floor(wp - nRaw * 0.05);
+ // Never hide floor blocks at or below the player's feet.
+ if (voxel.y < floor(uFeetY + 0.05)) return false;
+ vec3 blockCenter = voxel + 0.5;
+ vec3 v = blockCenter - uPlayerCenter;
+ float t = dot(v, uToCam);
+ if (t <= 0.35) return false;
+ vec3 perp = v - uToCam * t;
+ float distSq = dot(perp, perp);
+ return distSq < 1.22 * 1.22;
+}
 `;
 const lightAtlasHelpers=`
 uniform sampler2D uLightTex;
 uniform vec3 uLightOrigin;
 uniform float uLightReady;
 
-vec2 sampleLightAtlas(vec3 samplePos) {
- if (uLightReady < 0.5) return vec2(0.0);
- vec3 local = floor(samplePos - uLightOrigin) + 12.0;
+vec2 fetchLightCell(vec3 local) {
  if (local.x < 0.0 || local.x > 24.0 || local.y < 0.0 || local.y > 24.0 || local.z < 0.0 || local.z > 24.0) {
-  return vec2(0.0);
+  return vec2(-1.0);
  }
  float sy = floor(local.y / 5.0);
  float sx = local.y - sy * 5.0;
  vec2 uv = (vec2(sx * 25.0 + local.x, sy * 25.0 + local.z) + 0.5) / 125.0;
- return texture2D(uLightTex, uv).rg;
+ vec4 s = texture2D(uLightTex, uv);
+ return s.a > 0.5 ? s.rg : vec2(-1.0);
+}
+
+vec2 sampleLightAtlas(vec3 samplePos) {
+ if (uLightReady < 0.5) return vec2(0.0);
+ vec3 p = samplePos - uLightOrigin + 12.0 - 0.5;
+ vec3 i0 = floor(p);
+ vec3 f = clamp(p - i0, 0.0, 1.0);
+ vec2 sum = vec2(0.0);
+ float wSum = 0.0;
+ for (int dx = 0; dx <= 1; dx++) {
+  float wx = dx == 0 ? (1.0 - f.x) : f.x;
+  for (int dy = 0; dy <= 1; dy++) {
+   float wy = dy == 0 ? (1.0 - f.y) : f.y;
+   for (int dz = 0; dz <= 1; dz++) {
+    float wz = dz == 0 ? (1.0 - f.z) : f.z;
+    vec2 cell = fetchLightCell(i0 + vec3(float(dx), float(dy), float(dz)));
+    if (cell.x >= 0.0) {
+     float w = wx * wy * wz;
+     sum += cell * w;
+     wSum += w;
+    }
+   }
+  }
+ }
+ if (wSum > 0.0001) return sum / wSum;
+ vec2 c = fetchLightCell(floor(samplePos - uLightOrigin + 12.0));
+ return c.x >= 0.0 ? c : vec2(0.0);
 }
 `;
 const terrainLightingHelpers=`
@@ -125,18 +172,18 @@ float computePlayerLightFactor(vec3 worldPos, vec3 n) {
  if (uPlayerLightIntensity <= 0.001) return 0.0;
  vec3 toLight = uPlayerLightPos - worldPos;
  float distSq = dot(toLight, toLight);
- if (distSq > 144.0) return 0.0;
- vec2 vis = sampleLightAtlas(worldPos + n * 0.14);
+ if (distSq > 132.25) return 0.0;
+ vec2 vis = sampleLightAtlas(worldPos + n * 0.42);
  float directVis = vis.r;
  float bounceVis = vis.g;
  if (directVis <= 0.001 && bounceVis <= 0.001) return 0.0;
  float dist = sqrt(max(distSq, 0.0001));
  vec3 lDir = toLight / dist;
- float atten = uPlayerLightIntensity / (1.0 + distSq * 0.16);
- float rangeFade = clamp(1.0 - dist / 12.0, 0.0, 1.0);
+ float atten = uPlayerLightIntensity / (1.0 + distSq * 0.22);
+ float rangeFade = clamp(1.0 - dist / 11.5, 0.0, 1.0);
  rangeFade *= rangeFade;
- float lambert = max(dot(n, lDir), 0.22);
- return (directVis * lambert * 2.25 + bounceVis * 0.72) * atten * rangeFade;
+ float lambert = max(dot(n, lDir), 0.30);
+ return (directVis * lambert * 1.45 + bounceVis * 0.62) * atten * rangeFade;
 }
 
 vec3 computeVoxelLight(vec3 baseCol, vec3 worldNormal, vec3 worldPos, float skyLight) {
@@ -148,7 +195,9 @@ vec3 computeVoxelLight(vec3 baseCol, vec3 worldNormal, vec3 worldPos, float skyL
  vec3 skyLighting = (indirect + direct) * skyLight;
  float localAmt = computePlayerLightFactor(worldPos, n);
  vec3 localLighting = vec3(1.0, 0.78, 0.44) * localAmt;
- return baseCol * (skyLighting + localLighting);
+ vec3 lit = baseCol * (skyLighting + localLighting);
+ vec3 over = max(vec3(0.0), lit - vec3(0.85));
+ return lit - (over * over) / (over + vec3(0.65));
 }
 `;
 const mat=new THREE.ShaderMaterial({
@@ -162,7 +211,7 @@ const mat=new THREE.ShaderMaterial({
 ${caveCutHelpers}
 ${terrainLightingHelpers}
 void main() {
- if (isOutsideCaveSlice(vWorldPos)) {
+ if (isOutsideCaveSlice(vWorldPos) || isCameraSideOccluded(vWorldPos, vNormalDir)) {
   discard;
  }
  vec3 lit = computeVoxelLight(vColor, vNormalDir, vWorldPos, vSkyLight);
@@ -198,7 +247,7 @@ uniform float uPlayerLightIntensity;
 varying vec3 vWorldPos;
 varying float vSkyLight;
 void main() {
- if (isOutsideCaveSlice(vWorldPos)) {
+ if (isOutsideCaveSlice(vWorldPos) || isCameraSideOccluded(vWorldPos, vec3(0.0, 1.0, 0.0))) {
   discard;
  }
  float lightAmt = vSkyLight;
@@ -386,7 +435,7 @@ for(let x=0;x<CH;x++)for(let z=0;z<CH;z++){
  if(editedYs)for(const y of editedYs)if(y>=MIN_Y&&y<=MAX)candidates.add(y);
  for(const y of candidates){
   const type=typeAt(wx,y,wz);if(!type)continue;
-  if(y===MIN_Y||typeAt(wx,y+1,wz)===null||typeAt(wx,y-1,wz)===null||
+  if((y>MIN_Y&&typeAt(wx,y-1,wz)===null)||typeAt(wx,y+1,wz)===null||
      hasExposedNeighbor(wx+1,y,wz)||hasExposedNeighbor(wx-1,y,wz)||
      hasExposedNeighbor(wx,y,wz+1)||hasExposedNeighbor(wx,y,wz-1)){
    blocks.push([wx,y,wz,type]);
@@ -459,6 +508,7 @@ const n=f.d,v0=f.v[0],u=[f.v[1][0]-v0[0],f.v[1][1]-v0[1],f.v[1][2]-v0[2]],v=[f.v
 const na=n.findIndex(q=>q!==0),ua=u.findIndex(q=>q!==0),va=v.findIndex(q=>q!==0),ns=n[na],us=u[ua],vs=v[va],planes=facesByDir[fi];
 for(const [x,y,z,type] of blocks){const c=[x,y,z],neighbor=[x+n[0],y+n[1],z+n[2]];// Decide face visibility from voxel data only, never from neighbour load order.
 // This prevents both chunks from omitting a shared face after streaming/unloading.
+if(fi===3&&y<=MIN_Y)continue;
 const neighborExists=typeAt(...neighbor)!==null;
 const neighborCX=Math.floor(neighbor[0]/CH),neighborCZ=Math.floor(neighbor[2]/CH);
 const crossesChunk=neighborCX!==cx||neighborCZ!==cz;
@@ -772,8 +822,8 @@ function processChunkQueue(){
  // Keep the worker fed when a wide FOV exposes many new chunks at once.
  // The worker performs mesh generation off the render thread; bounded
  // in-flight work prevents an unbounded queue on lower-memory devices.
- const maxDispatch=terrainWorkers.length?Math.max(1,Math.min(Number(settings.chunkSpeed)||4,8)):1;
- const maxInFlight=terrainWorkers.length?Math.min(12,terrainWorkers.length*4):0;
+ const maxDispatch=terrainWorkers.length?Math.max(1,Math.min(20,Math.floor(Number(settings.chunkSpeed)||20))):1;
+ const maxInFlight=terrainWorkers.length?Math.min(20,Math.max(maxDispatch,terrainWorkers.length*5)):0;
  let dispatched=0;
  while(chunkQueue.length&&dispatched<maxDispatch&&(!terrainWorkers.length||workerQueued.size<maxInFlight)){
   let q;
@@ -939,9 +989,12 @@ function updateCamera(){
  camera.position.copy(cameraTargetPosition).add(cameraOrbitOffset);camera.lookAt(cameraTargetPosition);
  avatar.position.set(player.x,player.y-1.25,player.z);avatar.rotation.y=playerFacingYaw;avatar.visible=true;
  miningUniforms.uPlayerWorld.value.set(Math.floor(player.x)+.5,player.y-.45,Math.floor(player.z)+.5);
+ miningUniforms.uPlayerCenter.value.set(player.x,player.y-.5,player.z);
  miningUniforms.uFeetY.value=player.y-PLAYER_BOTTOM;
  camHorizVec.set(-Math.sin(cameraYaw),-Math.cos(cameraYaw));
  miningUniforms.uCamHoriz.value.copy(camHorizVec);
+ toCamVec.copy(cameraOrbitOffset).normalize();
+ miningUniforms.uToCam.value.copy(toCamVec);
  miningUniforms.uCaveRadius.value=Math.max(3,Math.min(20,settings.miningRadius??8));
  miningUniforms.uCaveHeight.value=Math.max(0,Math.min(8,settings.miningHeight??4));
  miningUniforms.uMiningActive.value=miningMode?1:0;
@@ -973,6 +1026,44 @@ function isInsideCaveSlice(pt){
  }
  return true;
 }
+function isCameraSideHiddenJS(hit){
+ if(caveOccludeTarget<.5||!hit)return false;
+ const pt=hit.point,n=hit.face?hit.face.normal:null;
+ const vx0=Math.floor(pt.x-(n?n.x*.05:0));
+ const vy0=Math.floor(pt.y-(n?n.y*.05:.05));
+ const vz0=Math.floor(pt.z-(n?n.z*.05:0));
+ if(vy0<Math.floor(miningUniforms.uFeetY.value+.05))return false;
+ const pc=miningUniforms.uPlayerCenter.value,tc=miningUniforms.uToCam.value;
+ const vx=(vx0+.5)-pc.x,vy=(vy0+.5)-pc.y,vz=(vz0+.5)-pc.z;
+ const t=vx*tc.x+vy*tc.y+vz*tc.z;
+ if(t<=.35)return false;
+ const px=vx-tc.x*t,py=vy-tc.y*t,pz=vz-tc.z*t;
+ return px*px+py*py+pz*pz<1.22*1.22;
+}
+function checkCameraSideBlocked(){
+ const tc=toCamVec;
+ const origins=[[player.x,player.y-.45,player.z],[player.x,player.y+.08,player.z]];
+ for(let oi=0;oi<origins.length;oi++){
+  const ox=origins[oi][0],oy=origins[oi][1],oz=origins[oi][2];
+  const maxDist=oi===0?18:12;
+  for(let s=.35;s<=maxDist;s+=.45){
+   const by=Math.floor(oy+tc.y*s);
+   if(by>MAX)break;
+   if(by<=MIN_Y)continue;
+   if(block(Math.floor(ox+tc.x*s),by,Math.floor(oz+tc.z*s))!==null)return true;
+  }
+ }
+ return false;
+}
+function updateCameraOcclusion(){
+ const oKey=Math.floor(player.x*2)+','+Math.floor(player.y*2)+','+Math.floor(player.z*2)+','+Math.round(cameraYaw*24)+','+Math.round(cameraPitch*24)+':'+worldEditVersion;
+ if(oKey!==cachedOccludeKey){
+  cachedOccludeKey=oKey;
+  caveOccludeTarget=checkCameraSideBlocked()?1:0;
+ }
+ smoothCaveOcclude=caveOccludeTarget;
+ miningUniforms.uCaveOccludeActive.value=smoothCaveOcclude;
+}
 function refreshTarget(){
  ray.far=cameraDistance+CH*2;
  camera.updateMatrixWorld(true);
@@ -981,8 +1072,10 @@ function refreshTarget(){
  for(const m of loaded.values())if(!m.geometry.boundingBox||ray.ray.intersectsBox(m.geometry.boundingBox))rayCandidates.push(m);
  const hits=ray.intersectObjects(rayCandidates,false);
  if(miningMode&&hits.length){
-  // Ignore invisible terrain outside the cave slice so clicks always hit the visible cave blocks.
-  selected=hits.find(h=>isInsideCaveSlice(h.point))||null;
+  // Ignore invisible terrain outside the cave slice or hidden whole blocks on the camera side.
+  selected=hits.find(h=>isInsideCaveSlice(h.point)&&!isCameraSideHiddenJS(h))||hits.find(h=>isInsideCaveSlice(h.point))||null;
+ }else if(smoothCaveOcclude>.5&&hits.length){
+  selected=hits.find(h=>!isCameraSideHiddenJS(h))||hits[0];
  }else{
   selected=hits.length?hits[0]:null;
  }
@@ -1197,13 +1290,17 @@ function updateLightingSystem(dt,nowSec){
   const flicker=.95+.05*Math.sin(nowSec*7.5);
   const lx=player.x,ly=player.y+.25,lz=player.z;
   miningUniforms.uPlayerLightPos.value.set(lx,ly,lz);
-  miningUniforms.uPlayerLightIntensity.value=1.35*flicker;
+  miningUniforms.uPlayerLightIntensity.value=1.08*flicker;
   playerLight.position.set(lx,ly+.2,lz);
-  playerLight.intensity=2.8*flicker;
+  playerLight.intensity=2.4*flicker;
+  if(playerModel&&playerModel.setLight){
+   playerModel.setLight(.88*flicker*(1-smoothPlayerSky*.6));
+  }
   nextShadowOpacity=.34;
  }else{
   miningUniforms.uPlayerLightIntensity.value=0;
   playerLight.intensity=0;
+  if(playerModel&&playerModel.setLight)playerModel.setLight(0);
  }
  if(Math.abs(nextShadowOpacity-lastShadowOpacity)>.003){
   lastShadowOpacity=nextShadowOpacity;
@@ -1276,8 +1373,28 @@ function applyMaxFps(value){
 }
 maxFpsOptions.forEach(option=>option.addEventListener('click',()=>applyMaxFps(option.dataset.maxFps)));
 applyMaxFps(settings.maxFps);
-function bindRange(id,key,out,suffix=''){let el=document.getElementById(id),o=document.getElementById(out);el.addEventListener('input',()=>{settings[key]=Number(el.value);if(key==='cameraFov'){settings.cameraFov=Math.max(15,Math.min(115,settings.cameraFov));applyFov();updateChunks(performance.now(),true)}if(key==='resolution'){applyResolution();o.value=resolutionPercent+'%';return}o.value=settings[key].toFixed(key==='cameraFov'||key==='arrowTurn'?2:0)+suffix;if(key==='render')updateChunks()})}
-function bindCheck(id,key){document.getElementById(id).addEventListener('change',e=>settings[key]=e.target.checked)}
+function formatSettingValue(key,val,suffix=''){
+ if(key==='cameraFov')return Math.round(val)+suffix;
+ if(key==='arrowTurn')return val.toFixed(2)+suffix;
+ if(key==='speed')return (val%1?val.toFixed(1):val.toFixed(0))+suffix;
+ return Math.round(val)+suffix;
+}
+function bindRange(id,key,out,suffix=''){
+ const el=document.getElementById(id),o=document.getElementById(out);
+ if(!el)return;
+ const apply=()=>{
+  const raw=Number(el.value);
+  settings[key]=raw;
+  if(key==='cameraFov'){settings.cameraFov=Math.max(15,Math.min(115,raw));applyFov();updateChunks(performance.now(),true)}
+  if(key==='resolution'){applyResolution();if(o)o.value=resolutionPercent+'%';return}
+  if(o)o.value=formatSettingValue(key,settings[key],suffix);
+  if(key==='render')updateChunks();
+ };
+ el.value=String(settings[key]);
+ if(o)o.value=key==='resolution'?resolutionPercent+'%':formatSettingValue(key,settings[key],suffix);
+ el.addEventListener('input',apply);
+}
+function bindCheck(id,key){const el=document.getElementById(id);if(!el)return;el.checked=Boolean(settings[key]);el.addEventListener('change',e=>settings[key]=e.target.checked)}
 function applyStartupCameraSettings(){
  settings.cameraFov=55;applyFov();
  // View zoom is permanently locked at 1x; only the FOV control changes the view.
@@ -1286,40 +1403,45 @@ function applyStartupCameraSettings(){
  updateCamera();
 }
 applyStartupCameraSettings();
-let outlineRebuildQueue=[],outlineRebuildPending=false;function rebuildLoadedChunks(){outlineRebuildQueue=[...loaded.keys()];outlineRebuildPending=true}function processOutlineRebuildQueue(){if(!outlineRebuildPending)return;const id=outlineRebuildQueue.shift();if(id){const oldMesh=loaded.get(id);if(oldMesh){const [cx,cz]=id.split(',').map(Number);const fresh=build(cx,cz);showChunkMesh(id,fresh);disposeChunkMesh(oldMesh)}}if(!outlineRebuildQueue.length)outlineRebuildPending=false}
-document.querySelectorAll('[data-selection-mode]').forEach(button=>button.addEventListener('click',()=>{settings.selectionMode=button.dataset.selectionMode;document.querySelectorAll('[data-selection-mode]').forEach(option=>{const active=option===button;option.classList.toggle('active',active);option.setAttribute('aria-pressed',String(active))});applySelectionStyle()}));
-document.querySelectorAll('[data-highlight-color]').forEach(button=>button.addEventListener('click',()=>{settings.highlightColor=button.dataset.highlightColor;document.querySelectorAll('[data-highlight-color]').forEach(option=>{const active=option===button;option.classList.toggle('active',active);option.setAttribute('aria-pressed',String(active))});applySelectionStyle()}));
-document.querySelectorAll('[data-outline-color]').forEach(button=>button.addEventListener('click',()=>{
- settings.outlineColor=button.dataset.outlineColor==='white'?'#ffffff':'#000000';
- document.querySelectorAll('[data-outline-color]').forEach(option=>{const active=option===button;option.classList.toggle('active',active);option.setAttribute('aria-pressed',String(active))});
- applySelectionStyle();
-}));
-document.getElementById('highlightOpacity').addEventListener('input',e=>{settings.highlightOpacity=Number(e.target.value);document.getElementById('highlightOpacityVal').value=Math.round(settings.highlightOpacity*100)+'%';applySelectionStyle()});
-document.getElementById('miningRadius').addEventListener('input',e=>{settings.miningRadius=Number(e.target.value);document.getElementById('miningRadiusVal').value=settings.miningRadius+' blocks';miningUniforms.uCaveRadius.value=settings.miningRadius});
-document.getElementById('miningHeight').addEventListener('input',e=>{settings.miningHeight=Number(e.target.value);document.getElementById('miningHeightVal').value=settings.miningHeight+' blocks';miningUniforms.uCaveHeight.value=settings.miningHeight});
-document.getElementById('cursorSize').addEventListener('input',e=>{const size=Number(e.target.value);document.documentElement.style.setProperty('--cursor-size',size+'px');document.getElementById('cursorSizeVal').value=size+' px'});document.documentElement.style.setProperty('--cursor-size',document.getElementById('cursorSize').value+'px');document.getElementById('outlineWidth').addEventListener('input',e=>{settings.outlineWidth=Number(e.target.value);document.getElementById('outlineWidthVal').value=settings.outlineWidth.toFixed(3)});document.getElementById('selectionWidth').addEventListener('input',e=>{settings.selectionWidth=Number(e.target.value);document.getElementById('selectionWidthVal').value=settings.selectionWidth.toFixed(3);updateSelectionThickness()});document.getElementById('outlineWidth').addEventListener('change',rebuildLoadedChunks);bindRange('cameraFov','cameraFov','cameraFovVal','°');bindRange('arrowTurn','arrowTurn','arrowTurnVal','×');bindRange('speed','speed','speedVal');bindRange('chunkSpeed','chunkSpeed','chunkSpeedVal','');document.getElementById('resolution').value=String(settings.resolution);document.getElementById('resolutionVal').value=settings.resolution+'%';bindRange('resolution','resolution','resolutionVal','%');
-document.addEventListener('keyup',e=>keys[e.code]=false);
+let outlineRebuildQueue=[],outlineRebuildPending=false;function rebuildLoadedChunks(){for(const m of reusableChunkMeshes.values())disposeChunkMesh(m);reusableChunkMeshes.clear();outlineRebuildQueue=[...loaded.keys()];outlineRebuildPending=true}function processOutlineRebuildQueue(){if(!outlineRebuildPending)return;const id=outlineRebuildQueue.shift();if(id){const oldMesh=loaded.get(id);if(oldMesh){const [cx,cz]=id.split(',').map(Number);const fresh=build(cx,cz);showChunkMesh(id,fresh);disposeChunkMesh(oldMesh)}}if(!outlineRebuildQueue.length)outlineRebuildPending=false}
 const crossEl=document.getElementById('cross');
-let cursorClientX=innerWidth/2,cursorClientY=innerHeight/2,cursorContrastDirty=true,lastCursorContrastAt=0;
-const cursorPixel=new Uint8Array(4),cursorDrawingSize=new THREE.Vector2();
-function updateCursorContrast(now){
- if(!gameStarted||settingsOpen||!crossEl)return;
- if(!cursorContrastDirty&&now-lastCursorContrastAt<80)return;
- lastCursorContrastAt=now;cursorContrastDirty=false;
- renderer.getDrawingBufferSize(cursorDrawingSize);
- if(cursorDrawingSize.x<1||cursorDrawingSize.y<1)return;
- const gl=renderer.getContext();
- const gx=Math.max(0,Math.min(cursorDrawingSize.x-1,Math.round(cursorClientX/Math.max(innerWidth,1)*cursorDrawingSize.x)));
- const gy=Math.max(0,Math.min(cursorDrawingSize.y-1,Math.round((1-cursorClientY/Math.max(innerHeight,1))*cursorDrawingSize.y)));
- gl.readPixels(gx,gy,1,1,gl.RGBA,gl.UNSIGNED_BYTE,cursorPixel);
- const a=cursorPixel[3];
- const lum=.2126*cursorPixel[0]+.7152*cursorPixel[1]+.0722*cursorPixel[2];
- crossEl.classList.toggle('on-dark',a>25&&lum<52);
-}
+const selectionModeButtons=[...document.querySelectorAll('[data-selection-mode]')];
+function syncSelectionModeButtons(){selectionModeButtons.forEach(option=>{const active=option.dataset.selectionMode===settings.selectionMode;option.classList.toggle('active',active);option.setAttribute('aria-pressed',String(active))})}
+selectionModeButtons.forEach(button=>button.addEventListener('click',()=>{settings.selectionMode=button.dataset.selectionMode;syncSelectionModeButtons();applySelectionStyle()}));
+syncSelectionModeButtons();
+const highlightColorButtons=[...document.querySelectorAll('[data-highlight-color]')];
+function syncHighlightColorButtons(){highlightColorButtons.forEach(option=>{const active=option.dataset.highlightColor===settings.highlightColor;option.classList.toggle('active',active);option.setAttribute('aria-pressed',String(active))})}
+highlightColorButtons.forEach(button=>button.addEventListener('click',()=>{settings.highlightColor=button.dataset.highlightColor;syncHighlightColorButtons();applySelectionStyle()}));
+syncHighlightColorButtons();
+const outlineColorButtons=[...document.querySelectorAll('[data-outline-color]')];
+function syncOutlineColorButtons(){const mode=(settings.outlineColor||'#000000').toLowerCase()==='#ffffff'?'white':'black';outlineColorButtons.forEach(option=>{const active=option.dataset.outlineColor===mode;option.classList.toggle('active',active);option.setAttribute('aria-pressed',String(active))})}
+outlineColorButtons.forEach(button=>button.addEventListener('click',()=>{settings.outlineColor=button.dataset.outlineColor==='white'?'#ffffff':'#000000';syncOutlineColorButtons();applySelectionStyle()}));
+syncOutlineColorButtons();
+const highlightOpacityEl=document.getElementById('highlightOpacity'),highlightOpacityVal=document.getElementById('highlightOpacityVal');
+if(highlightOpacityEl){const applyOpacity=()=>{settings.highlightOpacity=Number(highlightOpacityEl.value);if(highlightOpacityVal)highlightOpacityVal.value=Math.round(settings.highlightOpacity*100)+'%';applySelectionStyle()};highlightOpacityEl.value=String(settings.highlightOpacity);applyOpacity();highlightOpacityEl.addEventListener('input',applyOpacity)}
+const miningRadiusEl=document.getElementById('miningRadius'),miningRadiusVal=document.getElementById('miningRadiusVal');
+if(miningRadiusEl){const applyMiningRadius=()=>{settings.miningRadius=Number(miningRadiusEl.value);if(miningRadiusVal)miningRadiusVal.value=settings.miningRadius+' blocks';miningUniforms.uCaveRadius.value=settings.miningRadius};miningRadiusEl.value=String(settings.miningRadius);applyMiningRadius();miningRadiusEl.addEventListener('input',applyMiningRadius)}
+const miningHeightEl=document.getElementById('miningHeight'),miningHeightVal=document.getElementById('miningHeightVal');
+if(miningHeightEl){const applyMiningHeight=()=>{settings.miningHeight=Number(miningHeightEl.value);if(miningHeightVal)miningHeightVal.value=settings.miningHeight+' blocks';miningUniforms.uCaveHeight.value=settings.miningHeight};miningHeightEl.value=String(settings.miningHeight);applyMiningHeight();miningHeightEl.addEventListener('input',applyMiningHeight)}
+const cursorSizeEl=document.getElementById('cursorSize'),cursorSizeVal=document.getElementById('cursorSizeVal');
+if(cursorSizeEl){const applyCursorSize=()=>{const size=Math.max(6,Math.min(32,Number(cursorSizeEl.value)||12));settings.cursorSize=size;document.documentElement.style.setProperty('--cursor-size',size+'px');if(crossEl)crossEl.style.setProperty('--cursor-size',size+'px');if(cursorSizeVal)cursorSizeVal.value=size+' px'};cursorSizeEl.value=String(settings.cursorSize??12);applyCursorSize();cursorSizeEl.addEventListener('input',applyCursorSize)}
+const cursorOutlineEl=document.getElementById('cursorOutline'),cursorOutlineVal=document.getElementById('cursorOutlineVal');
+if(cursorOutlineEl){const applyCursorOutline=()=>{const w=Math.max(0,Math.min(10,Math.round((Number(cursorOutlineEl.value)||0)*10)/10));settings.cursorOutline=w;document.documentElement.style.setProperty('--cursor-outline',w+'px');if(crossEl){crossEl.style.setProperty('--cursor-outline',w+'px');crossEl.classList.toggle('no-outline',w<=0)}if(cursorOutlineVal)cursorOutlineVal.value=(w<=0?'0':w.toFixed(1))+' px'};cursorOutlineEl.value=String(settings.cursorOutline??1);applyCursorOutline();cursorOutlineEl.addEventListener('input',applyCursorOutline)}
+const invertCursorEl=document.getElementById('invertCursor');
+if(invertCursorEl){const applyInvertCursor=()=>{settings.invertCursor=Boolean(invertCursorEl.checked);if(crossEl)crossEl.classList.toggle('inverted',settings.invertCursor)};invertCursorEl.checked=Boolean(settings.invertCursor);applyInvertCursor();invertCursorEl.addEventListener('change',applyInvertCursor)}
+const outlineWidthEl=document.getElementById('outlineWidth'),outlineWidthVal=document.getElementById('outlineWidthVal');
+if(outlineWidthEl){const applyOutlineWidth=()=>{settings.outlineWidth=Number(outlineWidthEl.value);if(outlineWidthVal)outlineWidthVal.value=settings.outlineWidth.toFixed(2)};outlineWidthEl.value=String(settings.outlineWidth);applyOutlineWidth();outlineWidthEl.addEventListener('input',applyOutlineWidth);outlineWidthEl.addEventListener('change',rebuildLoadedChunks)}
+const selectionWidthEl=document.getElementById('selectionWidth'),selectionWidthVal=document.getElementById('selectionWidthVal');
+if(selectionWidthEl){const applySelectionWidth=()=>{settings.selectionWidth=Number(selectionWidthEl.value);if(selectionWidthVal)selectionWidthVal.value=settings.selectionWidth.toFixed(3);updateSelectionThickness()};selectionWidthEl.value=String(settings.selectionWidth);applySelectionWidth();selectionWidthEl.addEventListener('input',applySelectionWidth)}
+bindRange('cameraFov','cameraFov','cameraFovVal','°');
+bindRange('arrowTurn','arrowTurn','arrowTurnVal','×');
+bindRange('speed','speed','speedVal','');
+bindRange('chunkSpeed','chunkSpeed','chunkSpeedVal','');
+bindRange('resolution','resolution','resolutionVal','%');
+document.addEventListener('keyup',e=>keys[e.code]=false);
 renderer.domElement.addEventListener('pointerdown',e=>{
  if(settingsOpen||!gameStarted)return;
  updateMouseNDC(e);
- cursorClientX=e.clientX;cursorClientY=e.clientY;cursorContrastDirty=true;
  crossEl.style.left=e.clientX+"px";crossEl.style.top=e.clientY+"px";
  if(e.pointerType==="mouse"){
   e.preventDefault();
@@ -1332,7 +1454,6 @@ renderer.domElement.addEventListener('pointerdown',e=>{
 });
 renderer.domElement.addEventListener('pointermove',e=>{
  updateMouseNDC(e);
- cursorClientX=e.clientX;cursorClientY=e.clientY;cursorContrastDirty=true;
  crossEl.style.left=e.clientX+'px';crossEl.style.top=e.clientY+'px';
 });
 renderer.domElement.addEventListener('pointerup',e=>{
@@ -1413,7 +1534,7 @@ function updatePlayer(dt){
  else if(vy>0){vy=0;grounded=false}
  else {player.y=ny;grounded=false}
 }
-let last=performance.now(),lastRenderedFrame=0,fpsStart=last,fpsFrames=0,fps=0,lastStatsUpdate=0;function frame(now){const frameInterval=settings.maxFps>0?1000/settings.maxFps:0;if(frameInterval&&lastRenderedFrame&&now-lastRenderedFrame+0.25<frameInterval){requestAnimationFrame(frame);return}let dt=Math.min((now-last)/1000,.05);last=now;lastRenderedFrame=now;if(gameStarted){updatePlayer(dt);if(isMiningHeld&&!settingsOpen&&now>=nextHoldMineAt){edit(false);nextHoldMineAt=now+170}}else playerMoveSpeed=0;updateBreakParticles(dt);if(playerModel)playerModel.update(dt,playerMoveSpeed,grounded,fly);smoothArrowCamera(dt);updateCamera();updateLightingSystem(dt,now/1000);updateChunks(now);processChunkQueue();if(!gameReady){
+let last=performance.now(),lastRenderedFrame=0,fpsStart=last,fpsFrames=0,fps=0,lastStatsUpdate=0;function frame(now){const frameInterval=settings.maxFps>0?1000/settings.maxFps:0;if(frameInterval&&lastRenderedFrame&&now-lastRenderedFrame+0.25<frameInterval){requestAnimationFrame(frame);return}let dt=Math.min((now-last)/1000,.05);last=now;lastRenderedFrame=now;if(gameStarted){updatePlayer(dt);if(isMiningHeld&&!settingsOpen&&now>=nextHoldMineAt){edit(false);nextHoldMineAt=now+170}}else playerMoveSpeed=0;updateBreakParticles(dt);if(playerModel)playerModel.update(dt,playerMoveSpeed,grounded,fly);smoothArrowCamera(dt);updateCamera();updateCameraOcclusion(dt);updateLightingSystem(dt,now/1000);updateChunks(now);processChunkQueue();if(!gameReady){
  // Load a small 5x5 player core first; visible terrain streams in while playing.
  const total=25;
  let ready=0;
@@ -1422,5 +1543,5 @@ let last=performance.now(),lastRenderedFrame=0,fpsStart=last,fpsFrames=0,fps=0,l
  const pct=Math.floor(ready/total*100);
  loadStatus.textContent='Loading world… '+pct+'% ('+ready+'/'+total+' chunks)';
  if(ready===total){gameReady=true;loadStatus.textContent='World ready';playButton.disabled=false;playButton.textContent='PLAY GAME'}
-}processOutlineRebuildQueue();if(gameStarted)updateSelection(now);fpsFrames++;if(now-fpsStart>=500){fps=Math.round(fpsFrames*1000/(now-fpsStart));fpsFrames=0;fpsStart=now;}if(now-lastStatsUpdate>=100){lastStatsUpdate=now;stats.textContent='XYZ '+player.x.toFixed(1)+' / '+player.y.toFixed(1)+' / '+player.z.toFixed(1)+' · FPS '+fps}renderer.render(scene,camera);updateCursorContrast(now);requestAnimationFrame(frame)}player.y=groundTopAt(0,0)+PLAYER_BOTTOM;updateCamera();updateChunks();requestAnimationFrame(frame);
+}processOutlineRebuildQueue();if(gameStarted)updateSelection(now);fpsFrames++;if(now-fpsStart>=500){fps=Math.round(fpsFrames*1000/(now-fpsStart));fpsFrames=0;fpsStart=now;}if(now-lastStatsUpdate>=100){lastStatsUpdate=now;stats.textContent='XYZ '+player.x.toFixed(1)+' / '+player.y.toFixed(1)+' / '+player.z.toFixed(1)+' · FPS '+fps}renderer.render(scene,camera);requestAnimationFrame(frame)}player.y=groundTopAt(0,0)+PLAYER_BOTTOM;updateCamera();updateChunks();requestAnimationFrame(frame);
 addEventListener('resize',()=>{applyFov();applyResolution()});

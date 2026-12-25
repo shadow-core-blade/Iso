@@ -30,6 +30,8 @@
     <label>Player speed <input id="speed" type="range" min="2" max="14" step=".5" value="6"><output id="speedVal">6</output></label>
     <label>Chunk loading speed (chunks/frame) <input id="chunkSpeed" type="range" min="1" max="20" step="1" value="20"><output id="chunkSpeedVal">20</output></label>
     <label>Cursor size <input id="cursorSize" type="range" min="6" max="32" step="1" value="12"><output id="cursorSizeVal">12 px</output></label>
+    <label>Cursor outline thickness <input id="cursorOutline" type="range" min="0" max="10" step="0.1" value="1"><output id="cursorOutlineVal">1.0 px</output></label>
+    <label>Invert cursor colour <input id="invertCursor" type="checkbox"></label>
     <label>Resolution <input id="resolution" type="range" min="25" max="100" step="1" value="100"><output id="resolutionVal">100%</output></label>
     <div class="fps-options" role="group" aria-label="Maximum FPS limit"><span>Max FPS limit</span><div><button type="button" class="fps-option active" data-max-fps="0" aria-pressed="true">Unlimited</button><button type="button" class="fps-option" data-max-fps="30" aria-pressed="false">30 FPS</button><button type="button" class="fps-option" data-max-fps="60" aria-pressed="false">60 FPS</button></div></div>
     <label>Terrain outline thickness <input id="outlineWidth" type="range" min="0.01" max="0.3" step="0.01" value="0.08"><output id="outlineWidthVal">0.08</output></label>
@@ -42,7 +44,7 @@
     <label>Block selection thickness <input id="selectionWidth" type="range" min="0.01" max="0.12" step="0.005" value="0.025"><output id="selectionWidthVal">0.025</output></label>
     <button id="closeSettings">Resume game (P)</button>
   </div>
-  <div id="cross"></div>
+  <div id="cross"><span class="ch-o"></span><span class="cv-o"></span><span class="ch"></span><span class="cv"></span></div>
   <div id="msg">Click PLAY · L: Light</div>
   <div id="start"><div id="startPanel"><div id="loadStatus">Preparing world… 0%</div><button id="play" type="button" disabled>Loading world…</button></div></div>
   <script type="module" src="game.js"></script>

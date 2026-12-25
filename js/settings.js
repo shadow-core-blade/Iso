@@ -16,5 +16,8 @@ export const settings={
  outlineColor:'#000000',
  adaptiveResolution:false,
  miningRadius:8,
- miningHeight:4
+ miningHeight:4,
+ cursorSize:12,
+ cursorOutline:1,
+ invertCursor:false
 };

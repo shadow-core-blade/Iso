@@ -79,6 +79,9 @@ function buildRigFromTexture(skinTex) {
 
   const innerMat = new THREE.MeshLambertMaterial({
     map: skinTex,
+    emissive: 0xffe2b8,
+    emissiveMap: skinTex,
+    emissiveIntensity: 0,
     side: THREE.FrontSide,
     transparent: false,
     depthWrite: true,
@@ -86,6 +89,9 @@ function buildRigFromTexture(skinTex) {
 
   const outerMat = new THREE.MeshLambertMaterial({
     map: skinTex,
+    emissive: 0xffe2b8,
+    emissiveMap: skinTex,
+    emissiveIntensity: 0,
     alphaTest: 0.5,
     transparent: false,
     depthWrite: true,
@@ -225,7 +231,13 @@ function buildRigFromTexture(skinTex) {
     headPivot.rotation.z = Math.cos(walkPhase) * 0.02 * blendMove;
   }
 
-  return { group: root, update, triggerSwing };
+  function setLight(intensity) {
+    const clamped = Math.max(0, Math.min(1.5, Number(intensity) || 0));
+    innerMat.emissiveIntensity = clamped;
+    outerMat.emissiveIntensity = clamped;
+  }
+
+  return { group: root, update, triggerSwing, setLight };
 }
 
 function disposeGLTFResources(gltf) {
