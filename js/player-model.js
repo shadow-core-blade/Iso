@@ -1,8 +1,14 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 
-const MODEL_URL = '/minecraft_player/scene.gltf';
-const FALLBACK_TEXTURE_URL = '/minecraft_player/textures/Material_baseColor.png';
+const MODEL_URLS = [
+  './minecraft_player/scene.gltf',
+  './public/minecraft_player/scene.gltf',
+];
+const FALLBACK_TEXTURE_URLS = [
+  './minecraft_player/textures/Material_baseColor.png',
+  './public/minecraft_player/textures/Material_baseColor.png',
+];
 
 // Total visual height matches the game's PLAYER_BOTTOM (1.25) + PLAYER_TOP (0.25) = 1.5 units.
 const MODEL_HEIGHT = 1.5;
@@ -235,19 +241,30 @@ function disposeGLTFResources(gltf) {
 
 export async function loadPlayerModel() {
   const loader = new GLTFLoader();
-  try {
-    const gltf = await loader.loadAsync(MODEL_URL);
-    const skinTex = extractTextureFromGLTF(gltf);
-    disposeGLTFResources(gltf);
-    if (skinTex) {
-      return buildRigFromTexture(skinTex);
+  for (const url of MODEL_URLS) {
+    try {
+      const gltf = await loader.loadAsync(url);
+      const skinTex = extractTextureFromGLTF(gltf);
+      disposeGLTFResources(gltf);
+      if (skinTex) {
+        return buildRigFromTexture(skinTex);
+      }
+    } catch (err) {
+      console.warn(`Could not load player GLTF from ${url}:`, err);
     }
-  } catch (err) {
-    console.warn('Could not load player GLTF directly, falling back to extracted texture:', err);
   }
 
   const texLoader = new THREE.TextureLoader();
-  const fallbackTex = await texLoader.loadAsync(FALLBACK_TEXTURE_URL);
-  fallbackTex.flipY = false;
-  return buildRigFromTexture(fallbackTex);
+  let lastErr = null;
+  for (const url of FALLBACK_TEXTURE_URLS) {
+    try {
+      const fallbackTex = await texLoader.loadAsync(url);
+      fallbackTex.flipY = false;
+      return buildRigFromTexture(fallbackTex);
+    } catch (err) {
+      lastErr = err;
+      console.warn(`Could not load fallback player texture from ${url}:`, err);
+    }
+  }
+  throw lastErr || new Error('Failed to load player model assets');
 }

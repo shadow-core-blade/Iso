@@ -1,11 +1,11 @@
-import * as THREE from 'three';
 import {height} from './terrain.js';
 
 const CH=16;
+// Pre-converted linear RGB matching THREE.Color(0x69c94b / 0x8b4b32 / 0x858b8d) so the worker stays pure JS.
 const colors={
- grass:new THREE.Color(0x69c94b),
- dirt:new THREE.Color(0x8b4b32),
- stone:new THREE.Color(0x858b8d)
+ grass:{r:0.141263,g:0.584078,b:0.07036},
+ dirt:{r:0.258183,g:0.07036,b:0.031896},
+ stone:{r:0.234551,g:0.258183,b:0.266356}
 };
 self.onmessage=({data})=>{
  const {id,cx,cz,outlineWidth}=data;
