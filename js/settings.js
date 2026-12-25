@@ -15,9 +15,10 @@ export const settings={
  highlightColor:'black',
  outlineColor:'#000000',
  adaptiveResolution:false,
- miningRadius:8,
- miningHeight:4,
+ miningRadius:20,
+ miningHeight:8,
  cursorSize:12,
  cursorOutline:1,
- invertCursor:false
+ invertCursor:false,
+ cursorSensitivity:1
 };

@@ -106,10 +106,10 @@ bool isCameraSideOccluded(vec3 wp, vec3 rawNormal) {
  vec3 blockCenter = voxel + 0.5;
  vec3 v = blockCenter - uPlayerCenter;
  float t = dot(v, uToCam);
- if (t <= 0.35) return false;
+ if (t <= 0.12) return false;
  vec3 perp = v - uToCam * t;
  float distSq = dot(perp, perp);
- return distSq < 1.22 * 1.22;
+ return distSq < 1.92 * 1.92;
 }
 `;
 const lightAtlasHelpers=`
@@ -179,11 +179,11 @@ float computePlayerLightFactor(vec3 worldPos, vec3 n) {
  if (directVis <= 0.001 && bounceVis <= 0.001) return 0.0;
  float dist = sqrt(max(distSq, 0.0001));
  vec3 lDir = toLight / dist;
- float atten = uPlayerLightIntensity / (1.0 + distSq * 0.22);
- float rangeFade = clamp(1.0 - dist / 11.5, 0.0, 1.0);
- rangeFade *= rangeFade;
- float lambert = max(dot(n, lDir), 0.30);
- return (directVis * lambert * 1.45 + bounceVis * 0.62) * atten * rangeFade;
+ float atten = uPlayerLightIntensity / (1.0 + distSq * 0.18);
+ float rangeFade = clamp(1.0 - dist / 12.0, 0.0, 1.0);
+ rangeFade = rangeFade * rangeFade * (3.0 - 2.0 * rangeFade);
+ float lambert = max(dot(n, lDir), 0.34);
+ return (directVis * lambert * 1.42 + bounceVis * 0.72) * atten * rangeFade;
 }
 
 vec3 computeVoxelLight(vec3 baseCol, vec3 worldNormal, vec3 worldPos, float skyLight) {
@@ -194,7 +194,7 @@ vec3 computeVoxelLight(vec3 baseCol, vec3 worldNormal, vec3 worldPos, float skyL
  vec3 direct = uSunColor * max(dot(n, uSunDir), 0.0);
  vec3 skyLighting = (indirect + direct) * skyLight;
  float localAmt = computePlayerLightFactor(worldPos, n);
- vec3 localLighting = vec3(1.0, 0.78, 0.44) * localAmt;
+ vec3 localLighting = vec3(1.0, 0.80, 0.48) * (localAmt + 0.06 * smoothstep(0.0, 0.9, localAmt));
  vec3 lit = baseCol * (skyLighting + localLighting);
  vec3 over = max(vec3(0.0), lit - vec3(0.85));
  return lit - (over * over) / (over + vec3(0.65));
@@ -1036,17 +1036,17 @@ function isCameraSideHiddenJS(hit){
  const pc=miningUniforms.uPlayerCenter.value,tc=miningUniforms.uToCam.value;
  const vx=(vx0+.5)-pc.x,vy=(vy0+.5)-pc.y,vz=(vz0+.5)-pc.z;
  const t=vx*tc.x+vy*tc.y+vz*tc.z;
- if(t<=.35)return false;
+ if(t<=.12)return false;
  const px=vx-tc.x*t,py=vy-tc.y*t,pz=vz-tc.z*t;
- return px*px+py*py+pz*pz<1.22*1.22;
+ return px*px+py*py+pz*pz<1.92*1.92;
 }
 function checkCameraSideBlocked(){
  const tc=toCamVec;
- const origins=[[player.x,player.y-.45,player.z],[player.x,player.y+.08,player.z]];
+ const origins=[[player.x,player.y-.95,player.z],[player.x,player.y-.45,player.z],[player.x,player.y+.08,player.z]];
  for(let oi=0;oi<origins.length;oi++){
   const ox=origins[oi][0],oy=origins[oi][1],oz=origins[oi][2];
-  const maxDist=oi===0?18:12;
-  for(let s=.35;s<=maxDist;s+=.45){
+  const maxDist=oi===1?18:12;
+  for(let s=.3;s<=maxDist;s+=.42){
    const by=Math.floor(oy+tc.y*s);
    if(by>MAX)break;
    if(by<=MIN_Y)continue;
@@ -1268,36 +1268,51 @@ function requestPlayerLightVolume(ox,oy,oz){
   computeLightAtlasSync(ox,oy,oz);
  }
 }
+let smoothPlayerLightAmt=0,smoothLightPosInit=false;
+const smoothLightPos=new THREE.Vector3();
 function updateLightingSystem(dt,nowSec){
+ const safeDt=Math.min(dt,.05);
  const pbx=Math.floor(player.x),pby=Math.floor(player.y),pbz=Math.floor(player.z);
  const skyKey=pbx+','+pby+','+pbz+':'+worldEditVersion;
  if(skyKey!==cachedSkyKey){
   cachedSkyKey=skyKey;
   cachedSkyTarget=worldSkyLightAt(pbx,pby,pbz);
  }
- smoothPlayerSky+=(cachedSkyTarget-smoothPlayerSky)*(1-Math.exp(-8*Math.min(dt,.05)));
+ smoothPlayerSky+=(cachedSkyTarget-smoothPlayerSky)*(1-Math.exp(-8*safeDt));
  hemiLight.intensity=1.8*smoothPlayerSky;
  sun.intensity=1.65*smoothPlayerSky;
  let nextShadowOpacity=.34*smoothPlayerSky;
- if(playerLightOn){
-  let ox=pbx,oy=Math.floor(player.y+.1),oz=pbz;
-  if(block(ox,oy,oz)!==null)oy=Math.floor(player.y-.5);
-  const lKey=ox+','+oy+','+oz+':'+worldEditVersion;
-  if(lKey!==lightLastKey){
-   lightLastKey=lKey;
-   requestPlayerLightVolume(ox,oy,oz);
+ const lightBlend=1-Math.exp(-9*safeDt);
+ smoothPlayerLightAmt+=((playerLightOn?1:0)-smoothPlayerLightAmt)*lightBlend;
+ if(playerLightOn||smoothPlayerLightAmt>.004){
+  if(playerLightOn){
+   let ox=pbx,oy=Math.floor(player.y+.1),oz=pbz;
+   if(block(ox,oy,oz)!==null)oy=Math.floor(player.y-.5);
+   const lKey=ox+','+oy+','+oz+':'+worldEditVersion;
+   if(lKey!==lightLastKey){
+    lightLastKey=lKey;
+    requestPlayerLightVolume(ox,oy,oz);
+   }
   }
-  const flicker=.95+.05*Math.sin(nowSec*7.5);
-  const lx=player.x,ly=player.y+.25,lz=player.z;
-  miningUniforms.uPlayerLightPos.value.set(lx,ly,lz);
-  miningUniforms.uPlayerLightIntensity.value=1.08*flicker;
-  playerLight.position.set(lx,ly+.2,lz);
-  playerLight.intensity=2.4*flicker;
+  const flicker=.965+.035*Math.sin(nowSec*6.2);
+  const tx=player.x,ty=player.y+.22,tz=player.z;
+  if(!smoothLightPosInit){smoothLightPos.set(tx,ty,tz);smoothLightPosInit=true}
+  else{
+   const pBlend=1-Math.exp(-14*safeDt);
+   smoothLightPos.x+=(tx-smoothLightPos.x)*pBlend;
+   smoothLightPos.y+=(ty-smoothLightPos.y)*pBlend;
+   smoothLightPos.z+=(tz-smoothLightPos.z)*pBlend;
+  }
+  miningUniforms.uPlayerLightPos.value.copy(smoothLightPos);
+  miningUniforms.uPlayerLightIntensity.value=1.08*flicker*smoothPlayerLightAmt;
+  playerLight.position.set(smoothLightPos.x,smoothLightPos.y+.2,smoothLightPos.z);
+  playerLight.intensity=2.4*flicker*smoothPlayerLightAmt;
   if(playerModel&&playerModel.setLight){
-   playerModel.setLight(.88*flicker*(1-smoothPlayerSky*.6));
+   playerModel.setLight(.88*flicker*smoothPlayerLightAmt*(1-smoothPlayerSky*.6));
   }
-  nextShadowOpacity=.34;
+  nextShadowOpacity=Math.max(nextShadowOpacity,.34*smoothPlayerLightAmt);
  }else{
+  smoothPlayerLightAmt=0;
   miningUniforms.uPlayerLightIntensity.value=0;
   playerLight.intensity=0;
   if(playerModel&&playerModel.setLight)playerModel.setLight(0);
@@ -1375,7 +1390,7 @@ maxFpsOptions.forEach(option=>option.addEventListener('click',()=>applyMaxFps(op
 applyMaxFps(settings.maxFps);
 function formatSettingValue(key,val,suffix=''){
  if(key==='cameraFov')return Math.round(val)+suffix;
- if(key==='arrowTurn')return val.toFixed(2)+suffix;
+ if(key==='arrowTurn'||key==='cursorSensitivity')return val.toFixed(2)+suffix;
  if(key==='speed')return (val%1?val.toFixed(1):val.toFixed(0))+suffix;
  return Math.round(val)+suffix;
 }
@@ -1385,7 +1400,7 @@ function bindRange(id,key,out,suffix=''){
  const apply=()=>{
   const raw=Number(el.value);
   settings[key]=raw;
-  if(key==='cameraFov'){settings.cameraFov=Math.max(15,Math.min(115,raw));applyFov();updateChunks(performance.now(),true)}
+  if(key==='cameraFov'){settings.cameraFov=Math.max(5,Math.min(115,raw));applyFov();updateChunks(performance.now(),true)}
   if(key==='resolution'){applyResolution();if(o)o.value=resolutionPercent+'%';return}
   if(o)o.value=formatSettingValue(key,settings[key],suffix);
   if(key==='render')updateChunks();
@@ -1423,10 +1438,18 @@ const miningRadiusEl=document.getElementById('miningRadius'),miningRadiusVal=doc
 if(miningRadiusEl){const applyMiningRadius=()=>{settings.miningRadius=Number(miningRadiusEl.value);if(miningRadiusVal)miningRadiusVal.value=settings.miningRadius+' blocks';miningUniforms.uCaveRadius.value=settings.miningRadius};miningRadiusEl.value=String(settings.miningRadius);applyMiningRadius();miningRadiusEl.addEventListener('input',applyMiningRadius)}
 const miningHeightEl=document.getElementById('miningHeight'),miningHeightVal=document.getElementById('miningHeightVal');
 if(miningHeightEl){const applyMiningHeight=()=>{settings.miningHeight=Number(miningHeightEl.value);if(miningHeightVal)miningHeightVal.value=settings.miningHeight+' blocks';miningUniforms.uCaveHeight.value=settings.miningHeight};miningHeightEl.value=String(settings.miningHeight);applyMiningHeight();miningHeightEl.addEventListener('input',applyMiningHeight)}
-const cursorSizeEl=document.getElementById('cursorSize'),cursorSizeVal=document.getElementById('cursorSizeVal');
-if(cursorSizeEl){const applyCursorSize=()=>{const size=Math.max(6,Math.min(32,Number(cursorSizeEl.value)||12));settings.cursorSize=size;document.documentElement.style.setProperty('--cursor-size',size+'px');if(crossEl)crossEl.style.setProperty('--cursor-size',size+'px');if(cursorSizeVal)cursorSizeVal.value=size+' px'};cursorSizeEl.value=String(settings.cursorSize??12);applyCursorSize();cursorSizeEl.addEventListener('input',applyCursorSize)}
 const cursorOutlineEl=document.getElementById('cursorOutline'),cursorOutlineVal=document.getElementById('cursorOutlineVal');
-if(cursorOutlineEl){const applyCursorOutline=()=>{const w=Math.max(0,Math.min(10,Math.round((Number(cursorOutlineEl.value)||0)*10)/10));settings.cursorOutline=w;document.documentElement.style.setProperty('--cursor-outline',w+'px');if(crossEl){crossEl.style.setProperty('--cursor-outline',w+'px');crossEl.classList.toggle('no-outline',w<=0)}if(cursorOutlineVal)cursorOutlineVal.value=(w<=0?'0':w.toFixed(1))+' px'};cursorOutlineEl.value=String(settings.cursorOutline??1);applyCursorOutline();cursorOutlineEl.addEventListener('input',applyCursorOutline)}
+function applyCursorOutlineValue(rawVal){
+ const w=Math.max(0,Math.min(10,Math.round((Number(rawVal)||0)*10)/10));
+ settings.cursorOutline=w;
+ document.documentElement.style.setProperty('--cursor-outline',w+'px');
+ if(crossEl){crossEl.style.setProperty('--cursor-outline',w+'px');crossEl.classList.toggle('no-outline',w<=0)}
+ if(cursorOutlineEl)cursorOutlineEl.value=String(w);
+ if(cursorOutlineVal)cursorOutlineVal.value=(w<=0?'0':w.toFixed(1))+' px';
+}
+if(cursorOutlineEl){applyCursorOutlineValue(settings.cursorOutline??1);cursorOutlineEl.addEventListener('input',()=>applyCursorOutlineValue(cursorOutlineEl.value))}
+const cursorSizeEl=document.getElementById('cursorSize'),cursorSizeVal=document.getElementById('cursorSizeVal');
+if(cursorSizeEl){const applyCursorSize=(autoOutline=false)=>{const size=Math.max(6,Math.min(32,Number(cursorSizeEl.value)||12));settings.cursorSize=size;document.documentElement.style.setProperty('--cursor-size',size+'px');if(crossEl)crossEl.style.setProperty('--cursor-size',size+'px');if(cursorSizeVal)cursorSizeVal.value=size+' px';if(autoOutline)applyCursorOutlineValue(size/12)};cursorSizeEl.value=String(settings.cursorSize??12);applyCursorSize(false);cursorSizeEl.addEventListener('input',()=>applyCursorSize(true))}
 const invertCursorEl=document.getElementById('invertCursor');
 if(invertCursorEl){const applyInvertCursor=()=>{settings.invertCursor=Boolean(invertCursorEl.checked);if(crossEl)crossEl.classList.toggle('inverted',settings.invertCursor)};invertCursorEl.checked=Boolean(settings.invertCursor);applyInvertCursor();invertCursorEl.addEventListener('change',applyInvertCursor)}
 const outlineWidthEl=document.getElementById('outlineWidth'),outlineWidthVal=document.getElementById('outlineWidthVal');
@@ -1438,11 +1461,36 @@ bindRange('arrowTurn','arrowTurn','arrowTurnVal','×');
 bindRange('speed','speed','speedVal','');
 bindRange('chunkSpeed','chunkSpeed','chunkSpeedVal','');
 bindRange('resolution','resolution','resolutionVal','%');
+bindRange('cursorSensitivity','cursorSensitivity','cursorSensitivityVal','×');
 document.addEventListener('keyup',e=>keys[e.code]=false);
+let cursorX=innerWidth/2,cursorY=innerHeight/2,prevPtrX=null,prevPtrY=null;
+function syncCursorFromScreenPos(x,y){
+ cursorX=Math.max(0,Math.min(innerWidth,x));
+ cursorY=Math.max(0,Math.min(innerHeight,y));
+ const r=renderer.domElement.getBoundingClientRect();
+ mouseNDC.set(((cursorX-r.left)/r.width)*2-1,-((cursorY-r.top)/r.height)*2+1);
+ if(crossEl){crossEl.style.left=cursorX+'px';crossEl.style.top=cursorY+'px'}
+}
+function moveCursorByPointer(e,resetPrev=false){
+ const sens=Math.max(.2,Math.min(3,Number(settings.cursorSensitivity)||1));
+ if(Math.abs(sens-1)<.001){
+  prevPtrX=e.clientX;prevPtrY=e.clientY;
+  syncCursorFromScreenPos(e.clientX,e.clientY);
+  return;
+ }
+ if(resetPrev||prevPtrX===null||prevPtrY===null){
+  prevPtrX=e.clientX;prevPtrY=e.clientY;
+  syncCursorFromScreenPos(cursorX,cursorY);
+  return;
+ }
+ const dx=(e.clientX-prevPtrX)*sens;
+ const dy=(e.clientY-prevPtrY)*sens;
+ prevPtrX=e.clientX;prevPtrY=e.clientY;
+ syncCursorFromScreenPos(cursorX+dx,cursorY+dy);
+}
 renderer.domElement.addEventListener('pointerdown',e=>{
  if(settingsOpen||!gameStarted)return;
- updateMouseNDC(e);
- crossEl.style.left=e.clientX+"px";crossEl.style.top=e.clientY+"px";
+ moveCursorByPointer(e,e.pointerType!=='mouse');
  if(e.pointerType==="mouse"){
   e.preventDefault();
   if(e.button===0){isMiningHeld=true;edit(false);nextHoldMineAt=performance.now()+260}
@@ -1453,11 +1501,10 @@ renderer.domElement.addEventListener('pointerdown',e=>{
  renderer.domElement.setPointerCapture(e.pointerId);
 });
 renderer.domElement.addEventListener('pointermove',e=>{
- updateMouseNDC(e);
- crossEl.style.left=e.clientX+'px';crossEl.style.top=e.clientY+'px';
+ moveCursorByPointer(e,false);
 });
 renderer.domElement.addEventListener('pointerup',e=>{
- updateMouseNDC(e);if(e.button===0)isMiningHeld=false;if(!dragging)return;dragging=false;
+ moveCursorByPointer(e,false);if(e.button===0)isMiningHeld=false;if(!dragging)return;dragging=false;
  if(!dragMoved&&!settingsOpen&&e.pointerType!=="mouse")edit(false);
 });
 renderer.domElement.addEventListener('pointercancel',()=>{dragging=false;isMiningHeld=false});
