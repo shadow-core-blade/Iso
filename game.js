@@ -11,8 +11,16 @@ const camera=isoCamera;
 let cameraYaw=Math.PI/4,cameraPitch=.82,cameraTargetYaw=cameraYaw,cameraTargetPitch=cameraPitch,cameraDistance=12,dragging=false,dragMoved=false;
 const renderer=new THREE.WebGLRenderer({antialias:false,powerPreference:'high-performance'});
 let resolutionPercent=100;let renderScale=Math.max(.1,Math.min(2,devicePixelRatio));settings.resolution=100;renderer.setPixelRatio(Math.max(.1,Math.min(2,devicePixelRatio)));renderer.setSize(innerWidth,innerHeight);renderer.outputColorSpace=THREE.SRGBColorSpace;renderer.shadowMap.enabled=false;isoCamera.zoom=1;isoCamera.updateProjectionMatrix();document.body.appendChild(renderer.domElement);
-scene.add(new THREE.HemisphereLight(0xd9efff,0x586344,1.8));const sun=new THREE.DirectionalLight(0xfff1d2,1.65);sun.position.set(-35,65,25);sun.castShadow=false;sun.shadow.mapSize.set(512,512);sun.shadow.camera.left=-42;sun.shadow.camera.right=42;sun.shadow.camera.top=42;sun.shadow.camera.bottom=-42;sun.shadow.bias=-0.00035;scene.add(sun);
-const miningLight=new THREE.PointLight(0xffe8c2,0,16,1.5);scene.add(miningLight);
+const hemiLight=new THREE.HemisphereLight(0xd9efff,0x586344,1.8);scene.add(hemiLight);
+const sun=new THREE.DirectionalLight(0xfff1d2,1.65);sun.position.set(-35,65,25);sun.castShadow=false;sun.shadow.mapSize.set(512,512);sun.shadow.camera.left=-42;sun.shadow.camera.right=42;sun.shadow.camera.top=42;sun.shadow.camera.bottom=-42;sun.shadow.bias=-0.00035;scene.add(sun);
+const MAX_TORCHES=8;
+const torchLights=Array.from({length:MAX_TORCHES},()=>{const l=new THREE.PointLight(0xffb55a,0,12,1.8);scene.add(l);return l});
+const torchGroup=new THREE.Group();worldRoot.add(torchGroup);
+const torches=[];
+const torchStickGeo=new THREE.BoxGeometry(.13,.56,.13);
+const torchStickMat=new THREE.MeshLambertMaterial({color:0x6e4726});
+const torchFlameGeo=new THREE.BoxGeometry(.18,.18,.18);
+const torchFlameMat=new THREE.MeshBasicMaterial({color:0xffcf6e});
 const miningUniforms={
  uMiningActive:{value:0},
  uPlayerWorld:{value:new THREE.Vector3(0,0,0)},
@@ -25,16 +33,21 @@ const miningUniforms={
  uHemiGround:{value:new THREE.Color(0x586344).multiplyScalar(1.8/Math.PI)},
  uSunColor:{value:new THREE.Color(0xfff1d2).multiplyScalar(1.65/Math.PI)},
  uSunDir:{value:new THREE.Vector3(-35,65,25).normalize()},
- uOutlineColor:{value:new THREE.Color(0x101510)}
+ uOutlineColor:{value:new THREE.Color(0x101510)},
+ uTorchPos:{value:Array.from({length:MAX_TORCHES},()=>new THREE.Vector3())},
+ uTorchIntensity:{value:new Float32Array(MAX_TORCHES)}
 };
 let miningMode=false;
 const camHorizVec=new THREE.Vector2();
 const terrainVertexShader=`
+attribute float aSkyLight;
 varying vec3 vColor;
 varying vec3 vNormalDir;
 varying vec3 vWorldPos;
+varying float vSkyLight;
 void main() {
  vColor = color;
+ vSkyLight = aSkyLight;
  vNormalDir = normalize(mat3(modelMatrix) * normal);
  vec4 worldPosition = modelMatrix * vec4(position, 1.0);
  vWorldPos = worldPosition.xyz;
@@ -68,19 +81,42 @@ uniform vec3 uHemiSky;
 uniform vec3 uHemiGround;
 uniform vec3 uSunColor;
 uniform vec3 uSunDir;
+uniform vec3 uTorchPos[${MAX_TORCHES}];
+uniform float uTorchIntensity[${MAX_TORCHES}];
 varying vec3 vColor;
 varying vec3 vNormalDir;
 varying vec3 vWorldPos;
+varying float vSkyLight;
 
-vec3 computeVoxelLight(vec3 baseCol, vec3 worldNormal, vec3 worldPos, float miningOn) {
+float computeTorchFactor(vec3 worldPos, vec3 n) {
+ float total = 0.0;
+ for (int i = 0; i < ${MAX_TORCHES}; i++) {
+  float inten = uTorchIntensity[i];
+  if (inten <= 0.001) continue;
+  vec3 toLight = uTorchPos[i] - worldPos;
+  float distSq = dot(toLight, toLight);
+  if (distSq > 144.0) continue;
+  float dist = sqrt(max(distSq, 0.0001));
+  vec3 lDir = toLight / dist;
+  float atten = inten / (1.0 + distSq * 0.22);
+  float rangeFade = clamp(1.0 - dist / 12.0, 0.0, 1.0);
+  rangeFade *= rangeFade;
+  float lambert = max(dot(n, lDir), 0.16);
+  total += atten * rangeFade * lambert * 2.2;
+ }
+ return total;
+}
+
+vec3 computeVoxelLight(vec3 baseCol, vec3 worldNormal, vec3 worldPos, float skyLight) {
  vec3 n = normalize(worldNormal);
  if (!gl_FrontFacing) n = -n;
  float hemiMix = 0.5 * n.y + 0.5;
  vec3 indirect = mix(uHemiGround, uHemiSky, hemiMix);
  vec3 direct = uSunColor * max(dot(n, uSunDir), 0.0);
- float pDist = length(worldPos - uPlayerWorld);
- vec3 fill = vec3(1.0, 0.91, 0.76) * (0.75 / (1.0 + pDist * pDist * 0.035)) * miningOn;
- return baseCol * (indirect + direct + fill);
+ vec3 skyLighting = (indirect + direct) * skyLight;
+ float torchAmt = computeTorchFactor(worldPos, n);
+ vec3 torchLighting = vec3(1.0, 0.72, 0.36) * torchAmt;
+ return baseCol * (skyLighting + torchLighting);
 }
 `;
 const mat=new THREE.ShaderMaterial({
@@ -97,7 +133,7 @@ void main() {
  if (isOutsideCaveSlice(vWorldPos)) {
   discard;
  }
- vec3 lit = computeVoxelLight(vColor, vNormalDir, vWorldPos, uMiningActive);
+ vec3 lit = computeVoxelLight(vColor, vNormalDir, vWorldPos, vSkyLight);
  gl_FragColor = vec4(lit, 1.0);
  #include <colorspace_fragment>
 }
@@ -111,8 +147,11 @@ const terrainOutlineMat=new THREE.ShaderMaterial({
  depthTest:true,
  depthWrite:false,
  vertexShader:`
+attribute float aSkyLight;
 varying vec3 vWorldPos;
+varying float vSkyLight;
 void main() {
+ vSkyLight = aSkyLight;
  vec4 worldPosition = modelMatrix * vec4(position, 1.0);
  vWorldPos = worldPosition.xyz;
  gl_Position = projectionMatrix * viewMatrix * worldPosition;
@@ -121,12 +160,25 @@ void main() {
  fragmentShader:`
 ${caveCutHelpers}
 uniform vec3 uOutlineColor;
+uniform vec3 uTorchPos[${MAX_TORCHES}];
+uniform float uTorchIntensity[${MAX_TORCHES}];
 varying vec3 vWorldPos;
+varying float vSkyLight;
 void main() {
  if (isOutsideCaveSlice(vWorldPos)) {
   discard;
  }
- gl_FragColor = vec4(uOutlineColor, 1.0);
+ float lightAmt = vSkyLight;
+ for (int i = 0; i < ${MAX_TORCHES}; i++) {
+  float inten = uTorchIntensity[i];
+  if (inten <= 0.001) continue;
+  float distSq = dot(uTorchPos[i] - vWorldPos, uTorchPos[i] - vWorldPos);
+  if (distSq > 144.0) continue;
+  float dist = sqrt(max(distSq, 0.0001));
+  float fade = clamp(1.0 - dist / 12.0, 0.0, 1.0);
+  lightAmt += inten * fade * fade / (1.0 + distSq * 0.22);
+ }
+ gl_FragColor = vec4(uOutlineColor * clamp(lightAmt, 0.0, 1.0), 1.0);
  #include <colorspace_fragment>
 }
 `
@@ -237,11 +289,13 @@ function buildFastTerrainChunk(cx,cz){
   if(h>south)addEdge(wx,wz+1,wx+1,wz+1,y);
   if(h>north)addEdge(wx,wz,wx+1,wz,y);
  }
- const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(positions,3));g.setAttribute('normal',new THREE.Float32BufferAttribute(normals,3));g.setAttribute('color',new THREE.Float32BufferAttribute(cols,3));g.setIndex(indices);g.computeBoundingSphere();g.computeBoundingBox();
+ const skyArr=new Float32Array(positions.length/3);skyArr.fill(1);
+ const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(positions,3));g.setAttribute('normal',new THREE.Float32BufferAttribute(normals,3));g.setAttribute('color',new THREE.Float32BufferAttribute(cols,3));g.setAttribute('aSkyLight',new THREE.BufferAttribute(skyArr,1));g.setIndex(indices);g.computeBoundingSphere();g.computeBoundingBox();
  const mesh=new THREE.Mesh(g,mat);mesh.frustumCulled=true;mesh.receiveShadow=false;mesh.castShadow=false;mesh.userData.chunk=[cx,cz];
  if(edgePositions.length){
   const ep=[],ei=[];for(let i=0;i<edgePositions.length;i+=12){const base=ep.length/3;for(let j=0;j<12;j+=3)ep.push(edgePositions[i+j],edgePositions[i+j+1],edgePositions[i+j+2]);ei.push(base,base+1,base+2,base,base+2,base+3)}
-  const eg=new THREE.BufferGeometry();eg.setAttribute('position',new THREE.Float32BufferAttribute(ep,3));eg.setIndex(ei);eg.computeBoundingSphere();eg.computeBoundingBox();
+  const edgeSky=new Float32Array(ep.length/3);edgeSky.fill(1);
+  const eg=new THREE.BufferGeometry();eg.setAttribute('position',new THREE.Float32BufferAttribute(ep,3));eg.setAttribute('aSkyLight',new THREE.BufferAttribute(edgeSky,1));eg.setIndex(ei);eg.computeBoundingSphere();eg.computeBoundingBox();
   const outline=new THREE.Mesh(eg,terrainOutlineMat);outline.frustumCulled=true;outline.renderOrder=3;mesh.add(outline);
  }
  return mesh;
@@ -302,7 +356,49 @@ for(let x=0;x<CH;x++)for(let z=0;z<CH;z++){
   }
  }
 }
-const positions=[],normals=[],cols=[],indices=[];let count=0;
+const SKY_FALLOFF=[1,.72,.48,.28,.14,.06,.02,0];
+const MAX_SKY_DEPTH=6;
+const airSkyCache=new Map();
+const isSkyOpenAt=(x,y,z)=>{
+ const top=Math.max(height(x,z),columnEditTops.get(x+','+z)??(MIN_Y-1));
+ if(y>top)return true;
+ if(!editsByColumn.has(x+','+z))return false;
+ for(let cy=y;cy<=top;cy++){if(typeAt(x,cy,z)!==null)return false}
+ return true;
+};
+const getAirSkyLight=(ax,ay,az)=>{
+ const ck=key(ax,ay,az);
+ if(airSkyCache.has(ck))return airSkyCache.get(ck);
+ if(typeAt(ax,ay,az)!==null){airSkyCache.set(ck,0);return 0}
+ if(isSkyOpenAt(ax,ay,az)){airSkyCache.set(ck,1);return 1}
+ // Local 6-neighbor BFS through air voxels so enclosed caves fade naturally to pitch black.
+ const visited=new Set([ck]);
+ const queue=[[ax,ay,az,0]];
+ let qi=0,best=0;
+ while(qi<queue.length&&qi<140){
+  const [qx,qy,qz,d]=queue[qi++];
+  if(d>=MAX_SKY_DEPTH)continue;
+  const nd=d+1;
+  for(const [ox,oy,oz] of [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]]){
+   const nx=qx+ox,ny=qy+oy,nz=qz+oz;
+   if(ny<MIN_Y||ny>MAX+1)continue;
+   const nk=key(nx,ny,nz);
+   if(visited.has(nk))continue;
+   if(typeAt(nx,ny,nz)!==null)continue;
+   visited.add(nk);
+   if(isSkyOpenAt(nx,ny,nz)){
+    const val=SKY_FALLOFF[nd]??0;
+    if(val>best)best=val;
+    qi=queue.length;
+    break;
+   }
+   queue.push([nx,ny,nz,nd]);
+  }
+ }
+ airSkyCache.set(ck,best);
+ return best;
+};
+const positions=[],normals=[],cols=[],skyLights=[],indices=[];let count=0;
 for(let fi=0;fi<faces.length;fi++){
 const f=faces[fi];
 // Build exposed top surfaces directly from the authoritative voxel data.
@@ -311,10 +407,12 @@ if(fi===2){
  for(const [x,y,z,type] of blocks){
   if(typeAt(x,y+1,z)!==null)continue;
   const color=colors[type];
+  const sl=getAirSkyLight(x,y+1,z);
   for(const vertex of f.v){
    positions.push(x+vertex[0],y+vertex[1],z+vertex[2]);
    normals.push(0,1,0);
    cols.push(color.r*1.13,color.g*1.13,color.b*1.13);
+   skyLights.push(sl);
   }
   indices.push(count,count+1,count+2,count,count+2,count+3);count+=4;
  }
@@ -331,15 +429,16 @@ const crossesChunk=neighborCX!==cx||neighborCZ!==cz;
 // that is not resident in the scene; otherwise streamed terrain can look cut away.
 if(neighborExists&&(!crossesChunk||loaded.has(neighborCX+','+neighborCZ)))continue;
 const plane=c[na]+(ns>0?1:0),iu=us*c[ua],iv=vs*c[va];let entry=planes.get(plane);if(!entry){entry={mask:new Map(),minU:Infinity,maxU:-Infinity,minV:Infinity,maxV:-Infinity};planes.set(plane,entry)}entry.minU=Math.min(entry.minU,iu);entry.maxU=Math.max(entry.maxU,iu);entry.minV=Math.min(entry.minV,iv);entry.maxV=Math.max(entry.maxV,iv);entry.mask.set(iu+','+iv,type)}
-for(const [plane,entry] of planes){const {mask,minU,maxU,minV,maxV}=entry;for(let iu=minU;iu<=maxU;iu++)for(let iv=minV;iv<=maxV;iv++){const cell=iu+','+iv,type=mask.get(cell);if(!type)continue;let width=1;while(iu+width<=maxU&&mask.get((iu+width)+','+iv)===type)width++;let height=1,ok=true;while(iv+height<=maxV&&ok){for(let q=0;q<width;q++)if(mask.get((iu+q)+','+(iv+height))!==type){ok=false;break}if(ok)height++}// Keep grass side faces as individual 1x1 block faces so the 4px band repeats per block.
-if(n[1]===0){width=1;height=1}
+for(const [plane,entry] of planes){const {mask,minU,maxU,minV,maxV}=entry;for(let iu=minU;iu<=maxU;iu++)for(let iv=minV;iv<=maxV;iv++){const cell=iu+','+iv,type=mask.get(cell);if(!type)continue;let width=1;while(iu+width<=maxU&&mask.get((iu+width)+','+iv)===type)width++;let height=1,ok=true;while(iv+height<=maxV&&ok){for(let q=0;q<width;q++)if(mask.get((iu+q)+','+(iv+height))!==type){ok=false;break}if(ok)height++}// Keep side faces and cave ceilings 1x1 so per-block lighting gradients and grass side bands stay exact.
+if(n[1]===0||n[1]===-1){width=1;height=1}
 for(let a=0;a<width;a++)for(let b=0;b<height;b++)mask.delete((iu+a)+','+(iv+b));
 const c=[0,0,0];c[na]=plane-(ns>0?1:0);c[ua]=us*iu;c[va]=vs*iv;const base=[c[0]+v0[0],c[1]+v0[1],c[2]+v0[2]],p0=base,p1=[base[0]+u[0]*width,base[1]+u[1]*width,base[2]+u[2]*width],p3=[base[0]+v[0]*height,base[1]+v[1]*height,base[2]+v[2]*height],p2=[p1[0]+v[0]*height,p1[1]+v[1]*height,p1[2]+v[2]*height];
 const shade=n[1]===1?1.13:n[1]===-1?.65:n[0]!==0?.83:.92,color=colors[type];
+const sl=getAirSkyLight(c[0]+n[0],c[1]+n[1],c[2]+n[2]);
 const grassSide=type==='grass'&&n[1]===0,sideSoil=colors.dirt;
 const quad=[p0,p1,p2,p3];
 function addFlatQuad(points,faceColor){
- for(const p of points){positions.push(...p);normals.push(...n);cols.push(faceColor.r*shade,faceColor.g*shade,faceColor.b*shade)}
+ for(const p of points){positions.push(...p);normals.push(...n);cols.push(faceColor.r*shade,faceColor.g*shade,faceColor.b*shade);skyLights.push(sl)}
  indices.push(count,count+1,count+2,count,count+2,count+3);count+=4;
 }
 if(grassSide){
@@ -361,19 +460,20 @@ if(grassSide){
  }
 }else addFlatQuad(quad,color);
 }}}
-const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(positions,3));g.setAttribute('normal',new THREE.Float32BufferAttribute(normals,3));g.setAttribute('color',new THREE.Float32BufferAttribute(cols,3));g.setIndex(indices);g.computeBoundingSphere();g.computeBoundingBox();const mesh=new THREE.Mesh(g,mat);// Use computed geometry bounds to skip off-screen chunks during rendering.
+const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(positions,3));g.setAttribute('normal',new THREE.Float32BufferAttribute(normals,3));g.setAttribute('color',new THREE.Float32BufferAttribute(cols,3));g.setAttribute('aSkyLight',new THREE.Float32BufferAttribute(skyLights,1));g.setIndex(indices);g.computeBoundingSphere();g.computeBoundingBox();const mesh=new THREE.Mesh(g,mat);// Use computed geometry bounds to skip off-screen chunks during rendering.
 mesh.frustumCulled=true;mesh.receiveShadow=false;mesh.castShadow=false;mesh.userData.chunk=[cx,cz];
 mesh.userData.edgeSkirts={};
 
 // Thin .02-unit black outlines only where the top height changes; avoid a grid on flat terrain.
-const edgePositions=[];
+const edgePositions=[],edgeSkyValues=[];
 const edgeWidth=settings.outlineWidth,edgeY=.004;
 const topByColumn=new Map();
 for(const [wx,wy,wz] of blocks){const k=wx+','+wz;topByColumn.set(k,Math.max(topByColumn.get(k)??-Infinity,wy))}
-function addTopEdge(x1,z1,x2,z2,y){
+function addTopEdge(x1,z1,x2,z2,y,sl){
  const dx=x2-x1,dz=z2-z1,len=Math.hypot(dx,dz);if(!len)return;
  const ox=-dz/len*edgeWidth*.5,oz=dx/len*edgeWidth*.5;
  edgePositions.push(x1+ox,y,z1+oz,x2+ox,y,z2+oz,x2-ox,y,z2-oz,x1-ox,y,z1-oz);
+ edgeSkyValues.push(sl,sl,sl,sl);
 }
 function actualColumnTop(wx,wz){
  let top=Math.max(height(wx,wz),editTops.get(wx+','+wz)??-1);
@@ -382,20 +482,20 @@ function actualColumnTop(wx,wz){
 }
 for(const [wx,wy,wz] of blocks){
  if(topByColumn.get(wx+','+wz)!==wy)continue;
- const y=wy+1+edgeY;
+ const y=wy+1+edgeY,sl=getAirSkyLight(wx,wy+1,wz);
  const east=topByColumn.get((wx+1)+','+wz)??actualColumnTop(wx+1,wz);
  const west=topByColumn.get((wx-1)+','+wz)??actualColumnTop(wx-1,wz);
  const south=topByColumn.get(wx+','+(wz+1))??actualColumnTop(wx,wz+1);
  const north=topByColumn.get(wx+','+(wz-1))??actualColumnTop(wx,wz-1);
  // Draw each height-change edge once, from the higher column only.
- if(wy>east)addTopEdge(wx+1,wz,wx+1,wz+1,y);
- if(wy>west)addTopEdge(wx,wz,wx,wz+1,y);
- if(wy>south)addTopEdge(wx,wz+1,wx+1,wz+1,y);
- if(wy>north)addTopEdge(wx,wz,wx+1,wz,y);
+ if(wy>east)addTopEdge(wx+1,wz,wx+1,wz+1,y,sl);
+ if(wy>west)addTopEdge(wx,wz,wx,wz+1,y,sl);
+ if(wy>south)addTopEdge(wx,wz+1,wx+1,wz+1,y,sl);
+ if(wy>north)addTopEdge(wx,wz,wx+1,wz,y,sl);
 }
 if(edgePositions.length){
  const ep=[],ei=[];for(let i=0;i<edgePositions.length;i+=12){const base=ep.length/3;for(let j=0;j<12;j+=3)ep.push(edgePositions[i+j],edgePositions[i+j+1],edgePositions[i+j+2]);ei.push(base,base+1,base+2,base,base+2,base+3)}
- const eg=new THREE.BufferGeometry();eg.setAttribute('position',new THREE.Float32BufferAttribute(ep,3));eg.setIndex(ei);eg.computeBoundingSphere();eg.computeBoundingBox();
+ const eg=new THREE.BufferGeometry();eg.setAttribute('position',new THREE.Float32BufferAttribute(ep,3));eg.setAttribute('aSkyLight',new THREE.Float32BufferAttribute(edgeSkyValues,1));eg.setIndex(ei);eg.computeBoundingSphere();eg.computeBoundingBox();
  const outline=new THREE.Mesh(eg,terrainOutlineMat);
  outline.frustumCulled=true;outline.renderOrder=3;mesh.add(outline);
 }
@@ -573,6 +673,8 @@ function createTerrainWorker(){
   geometry.setAttribute('position',new THREE.BufferAttribute(data.positions,3));
   geometry.setAttribute('normal',new THREE.BufferAttribute(data.normals,3));
   geometry.setAttribute('color',new THREE.BufferAttribute(data.colors,3));
+  const skyArr=new Float32Array(data.positions.length/3);skyArr.fill(1);
+  geometry.setAttribute('aSkyLight',new THREE.BufferAttribute(skyArr,1));
   geometry.setIndex(new THREE.BufferAttribute(data.indices,1));
   geometry.computeBoundingSphere();geometry.computeBoundingBox();
   const mesh=new THREE.Mesh(geometry,mat);
@@ -584,8 +686,10 @@ function createTerrainWorker(){
     for(let j=0;j<12;j+=3)ep.push(data.edgePositions[i+j],data.edgePositions[i+j+1],data.edgePositions[i+j+2]);
     ei.push(base,base+1,base+2,base,base+2,base+3);
    }
+   const edgeSky=new Float32Array(ep.length/3);edgeSky.fill(1);
    const eg=new THREE.BufferGeometry();
    eg.setAttribute('position',new THREE.Float32BufferAttribute(ep,3));
+   eg.setAttribute('aSkyLight',new THREE.BufferAttribute(edgeSky,1));
    eg.setIndex(ei);eg.computeBoundingSphere();eg.computeBoundingBox();
    const outline=new THREE.Mesh(eg,terrainOutlineMat);
    outline.frustumCulled=true;outline.renderOrder=3;mesh.add(outline);
@@ -804,8 +908,6 @@ function updateCamera(){
  miningUniforms.uCaveRadius.value=Math.max(3,Math.min(20,settings.miningRadius??8));
  miningUniforms.uCaveHeight.value=Math.max(0,Math.min(8,settings.miningHeight??4));
  miningUniforms.uMiningActive.value=miningMode?1:0;
- miningLight.position.set(player.x,player.y+.4,player.z);
- miningLight.intensity=miningMode?2.8:0;
  // Track actual surface (including mined tunnels and placed blocks) for the ground shadow.
  const columnX=Math.floor(player.x),columnZ=Math.floor(player.z);
  if(columnX!==shadowColumnX||columnZ!==shadowColumnZ||groundProbeDirty){
@@ -896,20 +998,108 @@ function updateBreakParticles(dt){
   p.mesh.scale.setScalar(s);
  }
 }
-const miningToggleBtn=document.getElementById('miningToggleBtn');
 function setMiningMode(enabled){
  miningMode=Boolean(enabled);
- if(miningToggleBtn){
-  miningToggleBtn.classList.toggle('active',miningMode);
-  miningToggleBtn.setAttribute('aria-pressed',String(miningMode));
-  miningToggleBtn.textContent='Mining (M): '+(miningMode?'ON':'OFF');
- }
  miningUniforms.uMiningActive.value=miningMode?1:0;
  selected=null;selection.visible=false;
- msg.textContent=miningMode?'Mining cave view ON · showing only terrain around you':'Mining cave view OFF';
 }
 function toggleMiningMode(){setMiningMode(!miningMode)}
-if(miningToggleBtn)miningToggleBtn.addEventListener('click',()=>toggleMiningMode());
+function worldSkyLightAt(x,y,z){
+ const top=Math.max(height(x,z),columnEditTops.get(x+','+z)??(MIN_Y-1));
+ if(y>top)return 1;
+ const checkOpen=(cx,cy,cz)=>{
+  const cTop=Math.max(height(cx,cz),columnEditTops.get(cx+','+cz)??(MIN_Y-1));
+  if(cy>cTop)return true;
+  if(!editsByColumn.has(cx+','+cz))return false;
+  for(let yy=cy;yy<=cTop;yy++){if(block(cx,yy,cz)!==null)return false}
+  return true;
+ };
+ if(checkOpen(x,y,z))return 1;
+ const falloff=[1,.72,.48,.28,.14,.06,.02,0];
+ const visited=new Set([key(x,y,z)]),queue=[[x,y,z,0]];
+ let qi=0;
+ while(qi<queue.length&&qi<140){
+  const [qx,qy,qz,d]=queue[qi++];
+  if(d>=6)continue;
+  const nd=d+1;
+  for(const [ox,oy,oz] of [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]]){
+   const nx=qx+ox,ny=qy+oy,nz=qz+oz;
+   if(ny<MIN_Y||ny>MAX+1)continue;
+   const nk=key(nx,ny,nz);
+   if(visited.has(nk)||block(nx,ny,nz)!==null)continue;
+   visited.add(nk);
+   if(checkOpen(nx,ny,nz))return falloff[nd]??0;
+   queue.push([nx,ny,nz,nd]);
+  }
+ }
+ return 0;
+}
+let smoothPlayerSky=1;
+function updateLightingSystem(dt,nowSec){
+ const targetSky=worldSkyLightAt(Math.floor(player.x),Math.floor(player.y),Math.floor(player.z));
+ smoothPlayerSky+=(targetSky-smoothPlayerSky)*(1-Math.exp(-8*Math.min(dt,.05)));
+ hemiLight.intensity=1.8*smoothPlayerSky;
+ sun.intensity=1.65*smoothPlayerSky;
+ const sorted=torches.length>MAX_TORCHES
+  ?torches.slice().sort((a,b)=>((a.x-player.x)**2+(a.y-player.y)**2+(a.z-player.z)**2)-((b.x-player.x)**2+(b.y-player.y)**2+(b.z-player.z)**2))
+  :torches;
+ let nearestTorchGlow=0;
+ for(let i=0;i<MAX_TORCHES;i++){
+  const t=sorted[i];
+  if(t){
+   const flicker=.93+.07*Math.sin(nowSec*9.2+i*2.17);
+   const inten=1.25*flicker;
+   miningUniforms.uTorchPos.value[i].set(t.x+.5,t.y+.65,t.z+.5);
+   miningUniforms.uTorchIntensity.value[i]=inten;
+   torchLights[i].position.set(t.x+.5,t.y+.75,t.z+.5);
+   torchLights[i].intensity=2.6*flicker;
+   const d2=(t.x+.5-player.x)**2+(t.y+.65-player.y)**2+(t.z+.5-player.z)**2;
+   nearestTorchGlow=Math.max(nearestTorchGlow,Math.max(0,1-Math.sqrt(d2)/10));
+  }else{
+   miningUniforms.uTorchIntensity.value[i]=0;
+   torchLights[i].intensity=0;
+  }
+ }
+ shadow.material.opacity=.34*Math.min(1,Math.max(smoothPlayerSky,nearestTorchGlow));
+}
+function addTorchAt(x,y,z){
+ const k=key(x,y,z);
+ if(torches.some(t=>t.key===k))return false;
+ const g=new THREE.Group();
+ const stick=new THREE.Mesh(torchStickGeo,torchStickMat);stick.position.set(x+.5,y+.28,z+.5);
+ const flame=new THREE.Mesh(torchFlameGeo,torchFlameMat);flame.position.set(x+.5,y+.62,z+.5);
+ g.add(stick,flame);g.renderOrder=2;
+ torchGroup.add(g);
+ torches.push({x,y,z,key:k,mesh:g});
+ return true;
+}
+function removeTorchAt(x,y,z){
+ const k=key(x,y,z);
+ const idx=torches.findIndex(t=>t.key===k);
+ if(idx<0)return false;
+ torchGroup.remove(torches[idx].mesh);
+ torches.splice(idx,1);
+ return true;
+}
+function toggleTorch(){
+ refreshTarget();
+ if(selected){
+  const p=selected.point,n=selected.face.normal;
+  const tx=Math.floor(p.x+n.x*.501),ty=Math.floor(p.y+n.y*.501),tz=Math.floor(p.z+n.z*.501);
+  if(ty>=MIN_Y&&ty<=MAX){
+   if(!removeTorchAt(tx,ty,tz)&&block(tx,ty,tz)===null){
+    addTorchAt(tx,ty,tz);
+    if(playerModel)playerModel.triggerSwing();
+   }
+   return;
+  }
+ }
+ const px=Math.floor(player.x),py=Math.floor(player.y-PLAYER_BOTTOM+.1),pz=Math.floor(player.z);
+ if(!removeTorchAt(px,py,pz)&&block(px,py,pz)===null){
+  addTorchAt(px,py,pz);
+  if(playerModel)playerModel.triggerSwing();
+ }
+}
 function blockOverlapsPlayer(x,y,z){
  const r=.16,bodyBottom=player.y-1.25,bodyTop=player.y+.25;
  return x<player.x+r&&x+1>player.x-r&&z<player.z+r&&z+1>player.z-r&&y<bodyTop&&y+1>bodyBottom;
@@ -923,12 +1113,14 @@ function edit(place){
  if(y<MIN_Y||y>MAX)return;
  if(place){
   if(block(x,y,z)!==null||blockOverlapsPlayer(x,y,z))return;
+  removeTorchAt(x,y,z);
   setBlockEdit(x,y,z,'stone');
  }else{
   const prevType=block(x,y,z);
   if(prevType===null)return;
-  if(y<=MIN_Y){msg.textContent='Reached bedrock layer';return}
+  if(y<=MIN_Y)return;
   setBlockEdit(x,y,z,null);
+  removeTorchAt(x,y+1,z);
   spawnBreakParticles(x,y,z,prevType);
  }
  refreshEditedColumnTop(x,z);
@@ -936,11 +1128,10 @@ function edit(place){
  rebuildAt(x,z);
  selected=null;selection.visible=false;
  if(playerModel)playerModel.triggerSwing();
- msg.textContent=place?'Block placed':'Mined block';
 }
 let gameStarted=false,gameReady=false,isMiningHeld=false,nextHoldMineAt=0;
 const playButton=document.querySelector('#play'),loadStatus=document.querySelector('#loadStatus');
-playButton.onclick=()=>{if(!gameReady)return;gameStarted=true;document.querySelector('#start').style.display='none';document.body.classList.add('game-active');document.querySelector('#cross').style.left=(innerWidth/2)+'px';document.querySelector('#cross').style.top=(innerHeight/2)+'px';document.querySelector('#cross').style.display='block';msg.textContent='Click/Hold to mine · Right-click to place · M: Cave View'};
+playButton.onclick=()=>{if(!gameReady)return;gameStarted=true;document.querySelector('#start').style.display='none';document.body.classList.add('game-active');document.querySelector('#cross').style.left=(innerWidth/2)+'px';document.querySelector('#cross').style.top=(innerHeight/2)+'px';document.querySelector('#cross').style.display='block'};
 const panel=document.querySelector('#settings');
 function toggleSettings(){settingsOpen=!settingsOpen;isMiningHeld=false;panel.classList.toggle('open',settingsOpen);document.querySelector('#cross').style.display=gameStarted&&!settingsOpen?'block':'none'}
 function enableFly(){fly=true;vy=0;grounded=false}
@@ -949,6 +1140,7 @@ function toggleFly(){if(fly)disableFly();else enableFly()}
 document.addEventListener('keydown',e=>{
  if(e.code==='KeyP'&&!e.repeat){e.preventDefault();toggleSettings();return}
  if(e.code==='KeyM'&&!e.repeat){e.preventDefault();toggleMiningMode();return}
+ if(e.code==='KeyL'&&!e.repeat){e.preventDefault();if(gameStarted&&!settingsOpen)toggleTorch();return}
  if(e.code==='KeyG'&&!e.repeat){e.preventDefault();toggleFly()}
  if(e.code.startsWith("Arrow")){
   e.preventDefault();
@@ -1089,7 +1281,7 @@ function updatePlayer(dt){
  else if(vy>0){vy=0;grounded=false}
  else {player.y=ny;grounded=false}
 }
-let last=performance.now(),lastRenderedFrame=0,fpsStart=last,fpsFrames=0,fps=0,lastStatsUpdate=0;function frame(now){const frameInterval=settings.maxFps>0?1000/settings.maxFps:0;if(frameInterval&&lastRenderedFrame&&now-lastRenderedFrame+0.25<frameInterval){requestAnimationFrame(frame);return}let dt=Math.min((now-last)/1000,.05);last=now;lastRenderedFrame=now;if(gameStarted){updatePlayer(dt);if(isMiningHeld&&!settingsOpen&&now>=nextHoldMineAt){edit(false);nextHoldMineAt=now+170}}else playerMoveSpeed=0;updateBreakParticles(dt);if(playerModel)playerModel.update(dt,playerMoveSpeed,grounded,fly);smoothArrowCamera(dt);updateCamera();updateChunks(now);processChunkQueue();if(!gameReady){
+let last=performance.now(),lastRenderedFrame=0,fpsStart=last,fpsFrames=0,fps=0,lastStatsUpdate=0;function frame(now){const frameInterval=settings.maxFps>0?1000/settings.maxFps:0;if(frameInterval&&lastRenderedFrame&&now-lastRenderedFrame+0.25<frameInterval){requestAnimationFrame(frame);return}let dt=Math.min((now-last)/1000,.05);last=now;lastRenderedFrame=now;if(gameStarted){updatePlayer(dt);if(isMiningHeld&&!settingsOpen&&now>=nextHoldMineAt){edit(false);nextHoldMineAt=now+170}}else playerMoveSpeed=0;updateBreakParticles(dt);if(playerModel)playerModel.update(dt,playerMoveSpeed,grounded,fly);smoothArrowCamera(dt);updateCamera();updateLightingSystem(dt,now/1000);updateChunks(now);processChunkQueue();if(!gameReady){
  // Load a small 5x5 player core first; visible terrain streams in while playing.
  const total=25;
  let ready=0;

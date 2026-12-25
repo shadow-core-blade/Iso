@@ -1,8 +1,5 @@
-#hud{position:fixed;top:12px;left:12px;display:flex;align-items:center;gap:10px;padding:8px 12px;background:rgba(24,27,32,.86);border:1px solid #ffffff28;border-radius:10px;line-height:1.4;color:#e5e9f0;text-shadow:0 1px 2px #000;z-index:3}
-#stats{pointer-events:none;font-variant-numeric:tabular-nums}
-#miningToggleBtn{padding:4px 9px;border:1px solid #ffffff30;border-radius:7px;background:#343a44;color:#d6dce4;font:600 12px system-ui,sans-serif;cursor:pointer}
-#miningToggleBtn.active{background:#2d6d8f;border-color:#7fd0f8;color:#fff}
+#hud{position:fixed;top:12px;left:12px;padding:0;background:transparent;border:none;line-height:1.4;color:#e5e9f0;text-shadow:0 1px 3px #000,0 0 6px #0008;z-index:3;pointer-events:none}
+#stats{pointer-events:none;font-variant-numeric:tabular-nums;font-weight:600}
 @media(max-width:650px){
-  #hud{font-size:11px;gap:6px;padding:6px 9px}
-  #miningToggleBtn{font-size:11px;padding:3px 7px}
+  #hud{font-size:11px}
 }
