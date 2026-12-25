@@ -8,7 +8,7 @@ const worldRoot=new THREE.Group();worldRoot.scale.setScalar(1);scene.add(worldRo
 // Keep terrain inside the camera depth range while the player flies high.
 const isoCamera=new THREE.OrthographicCamera(-18*innerWidth/innerHeight,18*innerWidth/innerHeight,18,-18,.1,2000);
 const camera=isoCamera;
-let cameraYaw=Math.PI/4,cameraPitch=.82,cameraTargetYaw=cameraYaw,cameraTargetPitch=cameraPitch,cameraDistance=12,dragging=false,dragMoved=false;
+let cameraYaw=Math.PI/4,cameraPitch=.82,cameraTargetYaw=cameraYaw,cameraTargetPitch=cameraPitch,cameraDistance=12,dragging=false,dragMoved=false,lastPointerX=0,lastPointerY=0;
 const renderer=new THREE.WebGLRenderer({antialias:false,alpha:true,powerPreference:'high-performance'});
 renderer.setClearColor(0x000000,0);
 let resolutionPercent=Math.max(25,Math.min(100,Number(settings.resolution)||100));
