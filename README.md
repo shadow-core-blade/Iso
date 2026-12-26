@@ -1,16 +1,21 @@
 # iSO Adventure
 
-A browser-based isometric adventure game.
+A browser-based isometric voxel adventure game.
 
-## Run locally
+## Run
 
-1. Clone this repository.
-2. Open `index.html` in a modern browser.
+Open `index.html` in a modern browser, or publish the repository with GitHub Pages.
 
-## Project structure
+## Main files
 
-Add the game entry point at the repository root as `index.html`. Keep game code and assets in clearly named folders such as `src/` and `assets/`.
+- `index.html` — the complete game page and all in-game screen/UI markup.
+- `style.css` — the consolidated styles for the HUD, settings, loading screen, and overlays.
+- `game.js` — the consolidated game runtime, settings, terrain functions, and player-model loader.
 
-## Development
+## Runtime support files
 
-This project is intended to run in the browser without requiring a game engine.
+The terrain and lighting Web Workers remain in `js/` because browsers execute workers in their own module context. `js/terrain.js` is retained as a shared dependency for those workers. The player model and its texture assets remain in `public/minecraft_player/`.
+
+Three.js and its GLTF loader are loaded through the import map in `index.html`.
+
+The consolidation is intended to preserve the existing gameplay and UI; it does not redesign the game.
