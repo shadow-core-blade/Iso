@@ -239,6 +239,16 @@ void main() {
  if (isOutsideCaveSlice(vWorldPos, vNormalDir) || isCameraSideOccluded(vWorldPos, vNormalDir, false)) {
   discard;
  }
+ vec3 n = normalize(vNormalDir);
+ if (!gl_FrontFacing) n = -n;
+ float localAmt = computePlayerLightFactor(vWorldPos, n);
+ float totalLight = vSkyLight + localAmt;
+ if (totalLight <= 0.008) {
+  if (length(vWorldPos - uPlayerCenter) > 3.2) discard;
+  gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+  #include <colorspace_fragment>
+  return;
+ }
  vec3 lit = computeVoxelLight(vColor, vNormalDir, vWorldPos, vSkyLight);
  gl_FragColor = vec4(lit, 1.0);
  #include <colorspace_fragment>
@@ -287,6 +297,12 @@ void main() {
     lightAmt += occ * uPlayerLightIntensity * fade * fade / (1.0 + distSq * 0.16);
    }
   }
+ }
+ if (lightAmt <= 0.008) {
+  if (length(vWorldPos - uPlayerCenter) > 3.2) discard;
+  gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+  #include <colorspace_fragment>
+  return;
  }
  gl_FragColor = vec4(uOutlineColor * clamp(lightAmt, 0.0, 1.0), 1.0);
  #include <colorspace_fragment>
@@ -1132,8 +1148,13 @@ function makeCulledBlockMaterial(isTransparent){
   fragmentShader:`
 ${terrainLightingHelpers}
 uniform float uTransparencyOpacity;
+uniform vec3 uPlayerCenter;
 void main() {
- vec3 lit = computeVoxelLight(vColor, vNormalDir, vWorldPos, vSkyLight);
+ vec3 n = normalize(vNormalDir);
+ if (!gl_FrontFacing) n = -n;
+ float localAmt = computePlayerLightFactor(vWorldPos, n);
+ if (vSkyLight + localAmt <= 0.008 && length(vWorldPos - uPlayerCenter) > 3.2) discard;
+ vec3 lit = vSkyLight + localAmt <= 0.008 ? vec3(0.0) : computeVoxelLight(vColor, vNormalDir, vWorldPos, vSkyLight);
  float alpha = ${isTransparent?'clamp(1.0 - uTransparencyOpacity, 0.0, 1.0)':'1.0'};
  gl_FragColor = vec4(lit, alpha);
  #include <colorspace_fragment>
@@ -1198,7 +1219,7 @@ function rebuildAutoTransparencyMeshes(){
  }
  const r=Math.max(1,Math.min(12,Number(settings.transparencyRadius)||3));
  // Render smooth transparent faces for nearby blocks while the shader cuts the entire sightline even in deep caves.
- const maxT=16;
+ const maxT=24;
  const pc=miningUniforms.uPlayerCenter.value,tc=miningUniforms.uToCam.value;
  const minVoxelY=Math.floor(miningUniforms.uFeetY.value+.05);
  const rSq=r*r;
@@ -1309,6 +1330,31 @@ function updateCameraOcclusion(){
   rebuildAutoTransparencyMeshes();
  }
 }
+function sampleLightAtlasHitJS(wx,wy,wz){
+ if(!playerLightOn||miningUniforms.uLightReady.value<.5||!lightTex.image||!lightTex.image.data)return false;
+ const org=miningUniforms.uLightOrigin.value;
+ const lx=Math.floor(wx-org.x+LIGHT_R),ly=Math.floor(wy-org.y+LIGHT_R),lz=Math.floor(wz-org.z+LIGHT_R);
+ if(lx<0||lx>=LIGHT_DIM||ly<0||ly>=LIGHT_DIM||lz<0||lz>=LIGHT_DIM)return false;
+ const sx=ly%5,sy=Math.floor(ly/5);
+ const idx=((sy*LIGHT_DIM+lz)*LIGHT_ATLAS_SIZE+sx*LIGHT_DIM+lx)*4;
+ const data=lightTex.image.data;
+ return data[idx+3]>128&&(data[idx]>2||data[idx+1]>2);
+}
+function isHitVisibleInWorld(hit){
+ if(!hit||!hit.face)return false;
+ const pc=miningUniforms.uPlayerCenter.value;
+ const p=hit.point,n=hit.face.normal;
+ const dist=Math.hypot(p.x-pc.x,p.y-pc.y,p.z-pc.z);
+ // In mining mode or underground, never allow mining distant surface blocks through the void.
+ if((miningMode||cachedSkyTarget<.25)&&dist>14)return false;
+ // Unlit blocks beyond the player's immediate dark radius are invisible and unmineable.
+ const nx=Math.floor(p.x+n.x*.05),ny=Math.floor(p.y+n.y*.05),nz=Math.floor(p.z+n.z*.05);
+ const sky=getTransSkyLight(nx,ny,nz);
+ if(sky>.008)return true;
+ if(dist<=3.2)return true;
+ if(playerLightOn&&dist<=12&&sampleLightAtlasHitJS(nx,ny,nz))return true;
+ return false;
+}
 function refreshTarget(){
  ray.far=cameraDistance+CH*2;
  camera.updateMatrixWorld(true);
@@ -1317,12 +1363,12 @@ function refreshTarget(){
  for(const m of loaded.values())if(!m.geometry.boundingBox||ray.ray.intersectsBox(m.geometry.boundingBox))rayCandidates.push(m);
  const hits=ray.intersectObjects(rayCandidates,false);
  if(miningMode&&hits.length){
-  // Ignore invisible terrain outside the cave slice or hidden whole blocks on the camera side.
-  selected=hits.find(h=>isInsideCaveSlice(h)&&!isCameraSideHiddenJS(h))||hits.find(h=>isInsideCaveSlice(h))||null;
+  // Only target visible, lit, in-slice blocks—never hidden blocks or the surface grass from underground.
+  selected=hits.find(h=>isInsideCaveSlice(h)&&!isCameraSideHiddenJS(h)&&isHitVisibleInWorld(h))||null;
  }else if(smoothCaveOcclude>.5&&hits.length){
-  selected=hits.find(h=>!isCameraSideHiddenJS(h))||hits[0];
+  selected=hits.find(h=>!isCameraSideHiddenJS(h)&&isHitVisibleInWorld(h))||null;
  }else{
-  selected=hits.length?hits[0]:null;
+  selected=hits.find(h=>isHitVisibleInWorld(h))||null;
  }
 }
 const breakParticles=[];
@@ -1576,7 +1622,7 @@ function blockOverlapsPlayer(x,y,z){
  return x<player.x+r&&x+1>player.x-r&&z<player.z+r&&z+1>player.z-r&&y<bodyTop&&y+1>bodyBottom;
 }
 function edit(place){
- refreshTarget();if(!selected)return;
+ refreshTarget();if(!selected||!isHitVisibleInWorld(selected))return;
  const p=selected.point,n=selected.face.normal;
  // Pick the voxel immediately outside the hit face for placement, and inside it for mining.
  const step=place?.501:-.001;
@@ -1594,8 +1640,9 @@ function edit(place){
  }
  refreshEditedColumnTop(x,z);
  shadowColumnX=NaN;
+ if(playerLightOn)lightLastKey='';
  rebuildAt(x,z);
- selected=null;selection.visible=false;
+ refreshTarget();
  if(playerModel)playerModel.triggerSwing();
 }
 let gameStarted=false,gameReady=false,isMiningHeld=false,nextHoldMineAt=0;
@@ -1767,7 +1814,7 @@ renderer.domElement.addEventListener('pointerdown',e=>{
  moveCursorByPointer(e,e.pointerType!=='mouse');
  if(e.pointerType==="mouse"){
   e.preventDefault();
-  if(e.button===0){isMiningHeld=true;edit(false);nextHoldMineAt=performance.now()+260}
+  if(e.button===0){isMiningHeld=true;edit(false);nextHoldMineAt=performance.now()+90}
   else if(e.button===2)edit(true);
   return;
  }
@@ -1910,9 +1957,9 @@ function updateGamepad(dt,now){
  if(btnYJust)toggleMiningMode();
  // L2 -> Mine block (tap + hold); R2 -> Place block (tap + hold).
  gpMineHeld=l2Now;
- if(l2Now&&!l2Prev){edit(false);nextHoldMineAt=now+260}
+ if(l2Now&&!l2Prev){edit(false);nextHoldMineAt=now+90}
  gpPlaceHeld=r2Now;
- if(r2Now&&!r2Prev){edit(true);nextGpPlaceAt=now+260}
+ if(r2Now&&!r2Prev){edit(true);nextGpPlaceAt=now+90}
 }
 const forwardVec=new THREE.Vector3(),rightVec=new THREE.Vector3(),moveVec=new THREE.Vector3();
 function updatePlayer(dt){
@@ -1957,7 +2004,7 @@ function updatePlayer(dt){
  else if(vy>0){vy=0;grounded=false}
  else {player.y=ny;grounded=false}
 }
-let last=performance.now(),lastRenderedFrame=0,fpsStart=last,fpsFrames=0,fps=0,lastStatsUpdate=0;function frame(now){const frameInterval=settings.maxFps>0?1000/settings.maxFps:0;if(frameInterval&&lastRenderedFrame&&now-lastRenderedFrame+0.25<frameInterval){requestAnimationFrame(frame);return}let dt=Math.min((now-last)/1000,.05);last=now;lastRenderedFrame=now;updateGamepad(dt,now);if(gameStarted){if(!settingsOpen)updatePlayer(dt);else playerMoveSpeed=0;if((isMiningHeld||gpMineHeld)&&!settingsOpen&&now>=nextHoldMineAt){edit(false);nextHoldMineAt=now+170}if(gpPlaceHeld&&!settingsOpen&&now>=nextGpPlaceAt){edit(true);nextGpPlaceAt=now+200}}else playerMoveSpeed=0;updateBreakParticles(dt);if(playerModel)playerModel.update(dt,playerMoveSpeed,grounded,fly);smoothArrowCamera(dt);updateCamera();updateCameraOcclusion(dt);updateLightingSystem(dt,now/1000);updateChunks(now);processChunkQueue();if(!gameReady){
+let last=performance.now(),lastRenderedFrame=0,fpsStart=last,fpsFrames=0,fps=0,lastStatsUpdate=0;function frame(now){const frameInterval=settings.maxFps>0?1000/settings.maxFps:0;if(frameInterval&&lastRenderedFrame&&now-lastRenderedFrame+0.25<frameInterval){requestAnimationFrame(frame);return}let dt=Math.min((now-last)/1000,.05);last=now;lastRenderedFrame=now;updateGamepad(dt,now);if(gameStarted){if(!settingsOpen)updatePlayer(dt);else playerMoveSpeed=0;if((isMiningHeld||gpMineHeld)&&!settingsOpen&&now>=nextHoldMineAt){edit(false);nextHoldMineAt=now+55}if(gpPlaceHeld&&!settingsOpen&&now>=nextGpPlaceAt){edit(true);nextGpPlaceAt=now+55}}else playerMoveSpeed=0;updateBreakParticles(dt);if(playerModel)playerModel.update(dt,playerMoveSpeed,grounded,fly);smoothArrowCamera(dt);updateCamera();updateCameraOcclusion(dt);updateLightingSystem(dt,now/1000);updateChunks(now);processChunkQueue();if(!gameReady){
  // Load a small 5x5 player core first; visible terrain streams in while playing.
  const total=25;
  let ready=0;
