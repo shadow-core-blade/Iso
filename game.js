@@ -88,10 +88,6 @@ uniform float uTransparencyRadius;
 uniform vec3 uToCam;
 uniform vec3 uPlayerCenter;
 
-float ign(vec2 p) {
- return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
-}
-
 bool isOutsideCaveSlice(vec3 wp, vec3 rawNormal) {
  if (uMiningActive < 0.5) return false;
  vec3 nRaw = normalize(rawNormal);
@@ -115,6 +111,10 @@ bool isOutsideCaveSlice(vec3 wp, vec3 rawNormal) {
  return false;
 }
 
+float ign(vec2 p) {
+ return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
 bool isCameraSideOccluded(vec3 wp, vec3 rawNormal, bool isOutline) {
  if (uCaveOccludeActive < 0.5) return false;
  // uTransparencyOpacity: 0.0 = 0% transparent (solid), 1.0 = 100% transparent (hidden).
@@ -126,15 +126,14 @@ bool isCameraSideOccluded(vec3 wp, vec3 rawNormal, bool isOutline) {
  vec3 blockCenter = voxel + 0.5;
  vec3 v = blockCenter - uPlayerCenter;
  float t = dot(v, uToCam);
- if (t <= 0.05) return false;
+ if (t <= 0.05 || t > 14.0) return false;
  vec3 perp = v - uToCam * t;
  float distSq = dot(perp, perp);
  float r = max(1.0, uTransparencyRadius);
  if (distSq >= r * r) return false;
- if (isOutline) return uTransparencyOpacity > 0.45;
  if (uTransparencyOpacity >= 0.999) return true;
- float keepAlpha = 1.0 - uTransparencyOpacity;
- return ign(gl_FragCoord.xy) >= keepAlpha;
+ if (isOutline) return uTransparencyOpacity > 0.45;
+ return ign(gl_FragCoord.xy) < uTransparencyOpacity;
 }
 `;
 const lightAtlasHelpers=`
@@ -1074,13 +1073,13 @@ function isCameraSideHiddenJS(hit){
  const pc=miningUniforms.uPlayerCenter.value,tc=miningUniforms.uToCam.value;
  const vx=(vx0+.5)-pc.x,vy=(vy0+.5)-pc.y,vz=(vz0+.5)-pc.z;
  const t=vx*tc.x+vy*tc.y+vz*tc.z;
- if(t<=.05)return false;
+ if(t<=.05||t>14)return false;
  const px=vx-tc.x*t,py=vy-tc.y*t,pz=vz-tc.z*t;
  const tr=Math.max(1,miningUniforms.uTransparencyRadius.value);
  return px*px+py*py+pz*pz<tr*tr;
 }
 function isRayBlockedTowardCam(ox,oy,oz,tc){
- for(let s=.2;s<=28;s+=.35){
+ for(let s=.2;s<=14;s+=.35){
   const by=Math.floor(oy+tc.y*s);
   if(by>MAX)break;
   if(by<=MIN_Y)continue;
@@ -1090,11 +1089,9 @@ function isRayBlockedTowardCam(ox,oy,oz,tc){
 }
 function checkCameraSideBlocked(){
  const tc=toCamVec;
- // Horizontal perpendicular vector to camera sightline for left/right body coverage.
  let rx=-tc.z,rz=tc.x;
  const rLen=Math.hypot(rx,rz);
  if(rLen>1e-4){rx/=rLen;rz/=rLen}else{rx=1;rz=0}
- // Activate whenever ANY part of the player (head, torso, legs, left, right) is blocked by a block between player and camera.
  const rays=[
   [player.x,player.y+.16,player.z],
   [player.x,player.y-.45,player.z],
