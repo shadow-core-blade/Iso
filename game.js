@@ -204,11 +204,11 @@ float computePlayerLightFactor(vec3 worldPos, vec3 n) {
  if (directVis <= 0.001 && bounceVis <= 0.001) return 0.0;
  float dist = sqrt(max(distSq, 0.0001));
  vec3 lDir = toLight / dist;
- float atten = uPlayerLightIntensity / (1.0 + distSq * 0.18);
+ float atten = uPlayerLightIntensity / (1.0 + distSq * 0.14);
  float rangeFade = clamp(1.0 - dist / 12.0, 0.0, 1.0);
- rangeFade = rangeFade * rangeFade * (3.0 - 2.0 * rangeFade);
- float lambert = max(dot(n, lDir), 0.34);
- return (directVis * lambert * 1.42 + bounceVis * 0.72) * atten * rangeFade;
+ rangeFade = rangeFade * rangeFade * rangeFade * (rangeFade * (rangeFade * 6.0 - 15.0) + 10.0);
+ float lambert = max(dot(n, lDir), 0.42);
+ return (directVis * lambert * 1.38 + bounceVis * 0.80) * atten * rangeFade;
 }
 
 vec3 computeVoxelLight(vec3 baseCol, vec3 worldNormal, vec3 worldPos, float skyLight) {
@@ -219,10 +219,10 @@ vec3 computeVoxelLight(vec3 baseCol, vec3 worldNormal, vec3 worldPos, float skyL
  vec3 direct = uSunColor * max(dot(n, uSunDir), 0.0);
  vec3 skyLighting = (indirect + direct) * skyLight;
  float localAmt = computePlayerLightFactor(worldPos, n);
- vec3 localLighting = vec3(1.0, 0.80, 0.48) * (localAmt + 0.06 * smoothstep(0.0, 0.9, localAmt));
+ vec3 localLighting = vec3(1.0, 0.84, 0.56) * (localAmt + 0.09 * smoothstep(0.0, 0.85, localAmt));
  vec3 lit = baseCol * (skyLighting + localLighting);
- vec3 over = max(vec3(0.0), lit - vec3(0.85));
- return lit - (over * over) / (over + vec3(0.65));
+ vec3 over = max(vec3(0.0), lit - vec3(0.82));
+ return lit - (over * over) / (over + vec3(0.72));
 }
 `;
 const mat=new THREE.ShaderMaterial({
@@ -656,105 +656,85 @@ const chunkBox=new THREE.Box3(),chunkCorner=new THREE.Vector3();
 const chunkRayOrigin=new THREE.Vector3(),chunkRayDirection=new THREE.Vector3();
 let lastChunkRefresh=0,lastChunkCameraYaw=NaN,lastChunkCameraPitch=NaN;
 function updateChunks(now=performance.now(),force=false){
- const cameraTurned=Math.abs(cameraYaw-lastChunkCameraYaw)>.01||Math.abs(cameraPitch-lastChunkCameraPitch)>.01;
- if(!force&&now-lastChunkRefresh<33&&!cameraTurned)return;
+ const cameraTurned=Math.abs(cameraYaw-lastChunkCameraYaw)>.04||Math.abs(cameraPitch-lastChunkCameraPitch)>.04;
+ if(!force&&now-lastChunkRefresh<(cameraTurned?55:80))return;
  lastChunkRefresh=now;lastChunkCameraYaw=cameraYaw;lastChunkCameraPitch=cameraPitch;
  camera.updateMatrixWorld(true);
  camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
  chunkViewProjection.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse);
  chunkFrustum.setFromProjectionMatrix(chunkViewProjection);
- const camPos=camera.position;
- // Select chunks by testing each complete chunk AABB against the real camera
- // frustum. Corner-ray ground projections are incomplete when upper screen
- // rays point above the horizon (notably at 0.50x orthographic zoom), which
- // caused valid on-screen chunks to be omitted from frameChunks and unloaded.
  let scanRadius=12;
  if(camera.isOrthographicCamera){
   const halfW=Math.abs(camera.right-camera.left)/(2*Math.max(camera.zoom,.001));
   const halfH=Math.abs(camera.top-camera.bottom)/(2*Math.max(camera.zoom,.001));
-  // Convert the vertical screen span into its ground-plane reach. At low
-  // camera pitch the footprint stretches dramatically toward the horizon.
-  // Include the camera's horizontal orbit offset and a safety margin so the
-  // frustum scan never stops short of chunks that can enter the frame.
-  const groundHalfH=halfH/Math.max(Math.abs(Math.sin(cameraPitch)),.15);
+  const groundHalfH=halfH/Math.max(Math.abs(Math.sin(cameraPitch)),.18);
   const orbitReach=Math.abs(cameraDistance*Math.cos(cameraPitch));
-  scanRadius=Math.max(8,Math.ceil((2*(halfW+groundHalfH)+orbitReach)/CH)+6);
+  scanRadius=Math.min(26,Math.max(9,Math.ceil((1.8*(halfW+groundHalfH)+orbitReach)/CH)+4));
  }
  const scanCX=Math.floor(player.x/CH),scanCZ=Math.floor(player.z/CH);
  frameChunks.clear();
  for(let cx=scanCX-scanRadius;cx<=scanCX+scanRadius;cx++){
   for(let cz=scanCZ-scanRadius;cz<=scanCZ+scanRadius;cz++){
-   // Expand candidate bounds by half a chunk in X/Z. The camera frustum
-   // can graze a chunk while its terrain top remains visible (especially at
-   // 0.50x orthographic zoom and on mobile aspect ratios). A one-unit pad
-   // was too small and caused edge/behind-player chunks to be skipped.
-   // This only affects chunk residency; it does not alter terrain geometry
-   // or the camera/render settings.
    chunkBox.min.set((cx*CH-CH*.5),MIN_Y-1,(cz*CH-CH*.5));
    chunkBox.max.set(((cx+1)*CH+CH*.5),(MAX+2),((cz+1)*CH+CH*.5));
    if(chunkFrustum.intersectsBox(chunkBox))frameChunks.add(cx+','+cz);
   }
  }
- // Track recent movement and prefetch a 12-block step ahead without snapping player movement.
+ // Track recent movement and prefetch ahead of player motion.
  const moveDX=player.x-streamSampleX,moveDZ=player.z-streamSampleZ;
  if(moveDX*moveDX+moveDZ*moveDZ>=.04){const inv=1/Math.hypot(moveDX,moveDZ);streamDirectionX=moveDX*inv;streamDirectionZ=moveDZ*inv;streamSampleX=player.x;streamSampleZ=player.z;}
- // Expand the player-centred loaded core as camera distance increases.
- // At 5x it remains 11x11; at 10x it grows to 15x15.
+ // Always keep a tight 9x9 player-centered core resident so rapid D-pad turns never reveal unloaded edges beside the player.
  playerCoreChunks.clear();
  const pcx=Math.floor(player.x/CH),pcz=Math.floor(player.z/CH);
- const coreRadius=3;
+ const coreRadius=4;
  for(let dx=-coreRadius;dx<=coreRadius;dx++)for(let dz=-coreRadius;dz<=coreRadius;dz++)playerCoreChunks.add((pcx+dx)+','+(pcz+dz));
- // Keep the on-screen set separate from the small player-near prefetch ring.
- // Expanding a 5x5 ring around every visible chunk multiplied candidate count
- // and sorting work dramatically on wide/zoomed-out mobile views.
- // Do not use the approximate chunk-footprint rectangle as a visibility
- // test. At 0.50x orthographic zoom, corner rays can be nearly horizontal;
- // an incomplete footprint incorrectly hides chunks that are already loaded.
- // Chunk meshes remain visible; renderer culls them using geometry bounds.
- // Increase prefetch margin at long camera distances to reduce terrain unloading.
  wantedChunks.clear();
  const candidates=new Map();
- const addCandidate=(id,priority)=>{const [cx,cz]=id.split(',').map(Number);const dx=(cx*CH+CH*.5)-player.x,dz=(cz*CH+CH*.5)-player.z;const distance=dx*dx+dz*dz;const old=candidates.get(id);if(!old||priority<old.priority)candidates.set(id,{id,priority,distance})};
+ const addCandidate=(id,priority)=>{
+  const old=candidates.get(id);
+  if(old&&priority>=old.priority)return;
+  const sep=id.indexOf(',');
+  const cx=Number(id.slice(0,sep)),cz=Number(id.slice(sep+1));
+  const dx=(cx*CH+CH*.5)-player.x,dz=(cz*CH+CH*.5)-player.z;
+  candidates.set(id,{id,priority,distance:dx*dx+dz*dz});
+ };
  for(const id of playerCoreChunks)addCandidate(id,0);
  for(const id of frameChunks)addCandidate(id,1);
- // Preload two chunk rings outside the camera frustum so fast camera turns
- // reveal already-generated terrain instead of waiting for a fresh worker job.
+ // Keep a lightweight 1-chunk halo outside visible chunks so fast rotation loads smoothly without stalling the main thread.
  for(const id of frameChunks){
-  const [cx,cz]=id.split(',').map(Number);
-  for(let dx=-2;dx<=2;dx++)for(let dz=-2;dz<=2;dz++){
-   const ring=Math.max(Math.abs(dx),Math.abs(dz));
-   if(ring>0)addCandidate((cx+dx)+','+(cz+dz),2+ring*.1);
+  const sep=id.indexOf(',');
+  const cx=Number(id.slice(0,sep)),cz=Number(id.slice(sep+1));
+  for(let dx=-1;dx<=1;dx++)for(let dz=-1;dz<=1;dz++){
+   if(dx||dz)addCandidate((cx+dx)+','+(cz+dz),2);
   }
  }
- // Prefetch only around the player core, not around every visible chunk.
- // The latter creates thousands of duplicate candidates on large viewports.
- for(const id of playerCoreChunks){const [cx,cz]=id.split(',').map(Number);for(let dx=-2;dx<=2;dx++)for(let dz=-2;dz<=2;dz++)addCandidate((cx+dx)+','+(cz+dz),2)}
+ // Also prefetch in the target yaw direction while turning rapidly with D-pad Left/Right.
+ const turnDirX=-Math.sin(cameraTargetYaw),turnDirZ=-Math.cos(cameraTargetYaw);
+ const yawCX=Math.floor((player.x+turnDirX*CH*2.5)/CH),yawCZ=Math.floor((player.z+turnDirZ*CH*2.5)/CH);
+ for(let dx=-2;dx<=2;dx++)for(let dz=-2;dz<=2;dz++)addCandidate((yawCX+dx)+','+(yawCZ+dz),1.4);
  if(streamDirectionX||streamDirectionZ){
   const aheadCX=Math.floor((player.x+streamDirectionX*STREAM_STEP)/CH),aheadCZ=Math.floor((player.z+streamDirectionZ*STREAM_STEP)/CH);
-  for(let dx=-1;dx<=1;dx++)for(let dz=-1;dz<=1;dz++)addCandidate((aheadCX+dx)+','+(aheadCZ+dz),1.5);
+  for(let dx=-1;dx<=1;dx++)for(let dz=-1;dz<=1;dz++)addCandidate((aheadCX+dx)+','+(aheadCZ+dz),1.3);
  }
-
- // Keep every frustum-visible chunk resident, plus one additional ring of nearby chunks.
- // Chunk creation is paced by a small per-frame time budget to protect frame time.
- const residencyLimit=Math.min(900,Math.max(225,frameChunks.size+(16*scanRadius+40)));
+ const residencyLimit=Math.min(900,Math.max(260,frameChunks.size+(14*scanRadius+48)));
  const bounded=[...candidates.values()].sort((a,b)=>a.priority-b.priority||a.distance-b.distance).slice(0,residencyLimit);
  for(const item of bounded)wantedChunks.add(item.id);
  for(let i=chunkQueue.length-1;i>=0;i--){
   const q=chunkQueue[i];
   if(!wantedChunks.has(q.id)){queued.delete(q.id);chunkQueue.splice(i,1)}
  }
+ // Prioritize pending chunks by distance to the PLAYER (not the distant 192-unit camera orbit point) so nearby/side chunks load immediately.
  const pending=[];
  for(const id of wantedChunks)if(!loaded.has(id)&&!queued.has(id)&&!workerQueued.has(id)){
-  const [cx,cz]=id.split(',').map(Number);
-  const dx=(cx*CH+CH*.5)-camPos.x,dz=(cz*CH+CH*.5)-camPos.z;
+  const sep=id.indexOf(',');
+  const cx=Number(id.slice(0,sep)),cz=Number(id.slice(sep+1));
+  const dx=(cx*CH+CH*.5)-player.x,dz=(cz*CH+CH*.5)-player.z;
   pending.push({cx,cz,id,priority:dx*dx+dz*dz,frame:frameChunks.has(id),core:playerCoreChunks.has(id)});
  }
- pending.sort((a,b)=>(Number(b.core)-Number(a.core))||(Number(b.frame)-Number(a.frame))||(a.priority-b.priority));
  for(const q of pending){chunkQueue.push(q);queued.add(q.id)}
- // Refresh priority only when the camera/player footprint changes.
  for(const q of chunkQueue){
   q.frame=frameChunks.has(q.id);q.core=playerCoreChunks.has(q.id);
-  const dx=(q.cx*CH+CH*.5)-camPos.x,dz=(q.cz*CH+CH*.5)-camPos.z;
+  const dx=(q.cx*CH+CH*.5)-player.x,dz=(q.cz*CH+CH*.5)-player.z;
   q.priority=dx*dx+dz*dz;
  }
  chunkQueue.sort((a,b)=>(Number(b.core)-Number(a.core))||(Number(b.frame)-Number(a.frame))||(a.priority-b.priority));
@@ -843,7 +823,8 @@ function createTerrainWorker(){
 try{
  // Two workers allow terrain generation to proceed in parallel without
  // creating an excessive worker count on low-memory mobile devices.
- for(let i=0;i<2;i++)terrainWorkers.push(createTerrainWorker());
+ const workerCount=Math.min(4,Math.max(2,(navigator.hardwareConcurrency||4)>=6?4:2));
+ for(let i=0;i<workerCount;i++)terrainWorkers.push(createTerrainWorker());
 }catch(error){
  for(const worker of terrainWorkers)worker.terminate();
  terrainWorkers.length=0;
@@ -858,13 +839,8 @@ function hasNearbyChunkEdits(cx,cz){
 // Keep chunk builds on the fast terrain mesher whenever a chunk has no edits.
 function processChunkQueue(){
  if(!chunkQueue.length)return;
- // Clean procedural chunks are meshed off-thread; edited chunks use the
- // existing voxel mesher so block placement/mining remains authoritative.
- // Keep the worker fed when a wide FOV exposes many new chunks at once.
- // The worker performs mesh generation off the render thread; bounded
- // in-flight work prevents an unbounded queue on lower-memory devices.
  const maxDispatch=terrainWorkers.length?Math.max(1,Math.min(20,Math.floor(Number(settings.chunkSpeed)||20))):1;
- const maxInFlight=terrainWorkers.length?Math.min(20,Math.max(maxDispatch,terrainWorkers.length*5)):0;
+ const maxInFlight=terrainWorkers.length?Math.min(32,Math.max(maxDispatch,terrainWorkers.length*6)):0;
  let dispatched=0;
  while(chunkQueue.length&&dispatched<maxDispatch&&(!terrainWorkers.length||workerQueued.size<maxInFlight)){
   let q;
@@ -1016,14 +992,25 @@ function updateSelection(now){
  selection.visible=true;
 }
 const cameraTargetPosition=new THREE.Vector3(),cameraOrbitOffset=new THREE.Vector3();
-let shadowColumnX=NaN,shadowColumnZ=NaN,shadowGroundY=0;
-function updateCamera(){
+let shadowColumnX=NaN,shadowColumnZ=NaN,shadowGroundY=0,smoothAltZoom=1;
+function updateCamera(dt=.016){
  yaw=cameraTargetYaw;
  // At the exact top-down angle, world-up is parallel to the viewing direction.
  // Use the horizontal limiting up-vector so the camera remains stable at 90 degrees.
  const cp=Math.cos(cameraPitch),sp=Math.sin(cameraPitch);
  if(Math.abs(cp)<1e-7)camera.up.set(-Math.sin(cameraYaw),0,-Math.cos(cameraYaw));
  else camera.up.set(0,1,0);
+ // Track actual surface (including mined tunnels and placed blocks) for the ground shadow.
+ const columnX=Math.floor(player.x),columnZ=Math.floor(player.z);
+ if(columnX!==shadowColumnX||columnZ!==shadowColumnZ||groundProbeDirty){
+  shadowColumnX=columnX;shadowColumnZ=columnZ;shadowGroundY=cachedGroundTopAt(player.x,player.z,player.y-PLAYER_BOTTOM+.08);
+ }
+ // Scale orthographic zoom smoothly with player altitude above the ground so going up/down visibly moves the camera away from and toward terrain.
+ const altAbove=Math.max(0,(player.y-PLAYER_BOTTOM)-shadowGroundY);
+ const targetAltZoom=1+Math.min(3.5,Math.max(0,altAbove-1.2)*.04);
+ smoothAltZoom+=(targetAltZoom-smoothAltZoom)*(1-Math.exp(-8*Math.min(Math.max(dt,0),.05)));
+ const nextZoom=1/smoothAltZoom;
+ if(Math.abs(isoCamera.zoom-nextZoom)>.002){isoCamera.zoom=nextZoom;isoCamera.updateProjectionMatrix()}
  // Reuse camera vectors to avoid allocating new objects in the per-frame loop.
  cameraTargetPosition.set(player.x,player.y-.35,player.z);
  cameraOrbitOffset.set(Math.sin(cameraYaw)*cp,sp,Math.cos(cameraYaw)*cp).normalize().multiplyScalar(cameraDistance);
@@ -1039,12 +1026,9 @@ function updateCamera(){
  miningUniforms.uCaveRadius.value=Math.max(3,Math.min(20,settings.miningRadius??8));
  miningUniforms.uCaveHeight.value=Math.max(0,Math.min(8,settings.miningHeight??4));
  miningUniforms.uMiningActive.value=miningMode?1:0;
- // Track actual surface (including mined tunnels and placed blocks) for the ground shadow.
- const columnX=Math.floor(player.x),columnZ=Math.floor(player.z);
- if(columnX!==shadowColumnX||columnZ!==shadowColumnZ||groundProbeDirty){
-  shadowColumnX=columnX;shadowColumnZ=columnZ;shadowGroundY=cachedGroundTopAt(player.x,player.z,player.y-PLAYER_BOTTOM+.08);
- }
  shadow.position.set(player.x,shadowGroundY+.035,player.z);shadow.visible=true;
+ const sScale=Math.max(.35,1/(1+altAbove*.045));
+ shadow.scale.set(sScale,sScale,1);
 }
 function smoothArrowCamera(dt){
  const blend=1-Math.exp(-14*Math.min(dt,.05));
@@ -1569,11 +1553,11 @@ function updateLightingSystem(dt,nowSec){
   cachedSkyKey=skyKey;
   cachedSkyTarget=worldSkyLightAt(pbx,pby,pbz);
  }
- smoothPlayerSky+=(cachedSkyTarget-smoothPlayerSky)*(1-Math.exp(-8*safeDt));
+ smoothPlayerSky+=(cachedSkyTarget-smoothPlayerSky)*(1-Math.exp(-5.5*safeDt));
  hemiLight.intensity=1.8*smoothPlayerSky;
  sun.intensity=1.65*smoothPlayerSky;
  let nextShadowOpacity=.34*smoothPlayerSky;
- const lightBlend=1-Math.exp(-9*safeDt);
+ const lightBlend=1-Math.exp(-6.5*safeDt);
  smoothPlayerLightAmt+=((playerLightOn?1:0)-smoothPlayerLightAmt)*lightBlend;
  if(playerLightOn||smoothPlayerLightAmt>.004){
   if(playerLightOn){
@@ -1585,11 +1569,11 @@ function updateLightingSystem(dt,nowSec){
     requestPlayerLightVolume(ox,oy,oz);
    }
   }
-  const flicker=.965+.035*Math.sin(nowSec*6.2);
+  const flicker=.975+.025*Math.sin(nowSec*5.2);
   const tx=player.x,ty=player.y+.22,tz=player.z;
   if(!smoothLightPosInit){smoothLightPos.set(tx,ty,tz);smoothLightPosInit=true}
   else{
-   const pBlend=1-Math.exp(-14*safeDt);
+   const pBlend=1-Math.exp(-10*safeDt);
    smoothLightPos.x+=(tx-smoothLightPos.x)*pBlend;
    smoothLightPos.y+=(ty-smoothLightPos.y)*pBlend;
    smoothLightPos.z+=(tz-smoothLightPos.z)*pBlend;
@@ -1759,6 +1743,8 @@ const transOpacityEl=document.getElementById('transparencyOpacity'),transOpacity
 if(transOpacityEl){const applyTransOpacity=()=>{const pct=Math.max(0,Math.min(100,Number(transOpacityEl.value)||0));settings.transparencyOpacity=pct;miningUniforms.uTransparencyOpacity.value=pct/100;cachedTransMeshKey='';if(transOpacityVal)transOpacityVal.value=pct+'%'};transOpacityEl.value=String(settings.transparencyOpacity??70);applyTransOpacity();transOpacityEl.addEventListener('input',applyTransOpacity)}
 const transRadiusEl=document.getElementById('transparencyRadius'),transRadiusVal=document.getElementById('transparencyRadiusVal');
 if(transRadiusEl){const applyTransRadius=()=>{const r=Math.max(1,Math.min(12,Number(transRadiusEl.value)||3));settings.transparencyRadius=r;miningUniforms.uTransparencyRadius.value=r;cachedTransMeshKey='';if(transRadiusVal)transRadiusVal.value=r+' blocks'};transRadiusEl.value=String(settings.transparencyRadius??3);applyTransRadius();transRadiusEl.addEventListener('input',applyTransRadius)}
+const blockBreakDelayEl=document.getElementById('blockBreakDelay'),blockBreakDelayVal=document.getElementById('blockBreakDelayVal');
+if(blockBreakDelayEl){const applyBreakDelay=()=>{const ms=Math.max(50,Math.min(600,Math.round((Number(blockBreakDelayEl.value)||260)/10)*10));settings.blockBreakDelay=ms;if(blockBreakDelayVal)blockBreakDelayVal.value=ms+' ms'};blockBreakDelayEl.value=String(settings.blockBreakDelay??260);applyBreakDelay();blockBreakDelayEl.addEventListener('input',applyBreakDelay)}
 const cursorOutlineEl=document.getElementById('cursorOutline'),cursorOutlineVal=document.getElementById('cursorOutlineVal');
 function applyCursorOutlineValue(rawVal){
  const w=Math.max(0,Math.min(10,Math.round((Number(rawVal)||0)*10)/10));
@@ -1814,7 +1800,7 @@ renderer.domElement.addEventListener('pointerdown',e=>{
  moveCursorByPointer(e,e.pointerType!=='mouse');
  if(e.pointerType==="mouse"){
   e.preventDefault();
-  if(e.button===0){isMiningHeld=true;edit(false);nextHoldMineAt=performance.now()+90}
+  if(e.button===0){isMiningHeld=true;edit(false);nextHoldMineAt=performance.now()+Math.max(50,Number(settings.blockBreakDelay)||260)}
   else if(e.button===2)edit(true);
   return;
  }
@@ -2144,9 +2130,9 @@ function updateGamepad(dt,now){
  if(btnYJust)toggleMiningMode();
  // L2 -> Mine block (tap + hold); R2 -> Place block (tap + hold).
  gpMineHeld=l2Now;
- if(l2Now&&!l2Prev){edit(false);nextHoldMineAt=now+90}
+ if(l2Now&&!l2Prev){edit(false);nextHoldMineAt=now+Math.max(50,Number(settings.blockBreakDelay)||260)}
  gpPlaceHeld=r2Now;
- if(r2Now&&!r2Prev){edit(true);nextGpPlaceAt=now+90}
+ if(r2Now&&!r2Prev){edit(true);nextGpPlaceAt=now+Math.max(50,Number(settings.blockBreakDelay)||260)}
 }
 const forwardVec=new THREE.Vector3(),rightVec=new THREE.Vector3(),moveVec=new THREE.Vector3();
 function updatePlayer(dt){
@@ -2191,7 +2177,7 @@ function updatePlayer(dt){
  else if(vy>0){vy=0;grounded=false}
  else {player.y=ny;grounded=false}
 }
-let last=performance.now(),lastRenderedFrame=0,fpsStart=last,fpsFrames=0,fps=0,lastStatsUpdate=0;function frame(now){const frameInterval=settings.maxFps>0?1000/settings.maxFps:0;if(frameInterval&&lastRenderedFrame&&now-lastRenderedFrame+0.25<frameInterval){requestAnimationFrame(frame);return}let dt=Math.min((now-last)/1000,.05);last=now;lastRenderedFrame=now;updateGamepad(dt,now);if(gameStarted){if(!settingsOpen)updatePlayer(dt);else playerMoveSpeed=0;if((isMiningHeld||gpMineHeld)&&!settingsOpen&&now>=nextHoldMineAt){edit(false);nextHoldMineAt=now+55}if(gpPlaceHeld&&!settingsOpen&&now>=nextGpPlaceAt){edit(true);nextGpPlaceAt=now+55}}else playerMoveSpeed=0;updateBreakParticles(dt);if(playerModel)playerModel.update(dt,playerMoveSpeed,grounded,fly);smoothArrowCamera(dt);updateCamera();updateCameraOcclusion(dt);updateLightingSystem(dt,now/1000);updateChunks(now);processChunkQueue();if(!gameReady){
+let last=performance.now(),lastRenderedFrame=0,fpsStart=last,fpsFrames=0,fps=0,lastStatsUpdate=0;function frame(now){const frameInterval=settings.maxFps>0?1000/settings.maxFps:0;if(frameInterval&&lastRenderedFrame&&now-lastRenderedFrame+0.25<frameInterval){requestAnimationFrame(frame);return}let dt=Math.min((now-last)/1000,.05);last=now;lastRenderedFrame=now;updateGamepad(dt,now);if(gameStarted){if(!settingsOpen)updatePlayer(dt);else playerMoveSpeed=0;const holdRepeat=Math.max(50,Math.round((Number(settings.blockBreakDelay)||260)*.65));if((isMiningHeld||gpMineHeld)&&!settingsOpen&&now>=nextHoldMineAt){edit(false);nextHoldMineAt=now+holdRepeat}if(gpPlaceHeld&&!settingsOpen&&now>=nextGpPlaceAt){edit(true);nextGpPlaceAt=now+Math.max(70,holdRepeat)}}else playerMoveSpeed=0;updateBreakParticles(dt);if(playerModel)playerModel.update(dt,playerMoveSpeed,grounded,fly);smoothArrowCamera(dt);updateCamera(dt);updateCameraOcclusion(dt);updateLightingSystem(dt,now/1000);updateChunks(now);processChunkQueue();if(!gameReady){
  // Load a small 5x5 player core first; visible terrain streams in while playing.
  const total=25;
  let ready=0;

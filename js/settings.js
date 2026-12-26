@@ -23,5 +23,6 @@ export const settings={
  cursorSize:12,
  cursorOutline:1,
  invertCursor:false,
- cursorSensitivity:1
+ cursorSensitivity:1,
+ blockBreakDelay:260
 };
