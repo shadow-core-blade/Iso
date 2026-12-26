@@ -1651,13 +1651,15 @@ document.addEventListener('keydown',e=>{
  if(e.code==='KeyM'&&!e.repeat){e.preventDefault();toggleMiningMode();return}
  if(e.code==='KeyL'&&!e.repeat){e.preventDefault();togglePlayerLight();return}
  if(e.code==='KeyG'&&!e.repeat){e.preventDefault();toggleFly()}
- if(e.code.startsWith("Arrow")){
+ if(e.code.startsWith("Arrow")||e.code==="Numpad8"||e.code==="Numpad5"||e.code==="Numpad4"||e.code==="Numpad6"){
+  const tag=e.target&&e.target.tagName;
+  if(tag==='INPUT'||tag==='TEXTAREA')return;
   e.preventDefault();
-  if(e.code==="ArrowLeft")cameraTargetYaw-=.075*settings.arrowTurn;
-  if(e.code==="ArrowRight")cameraTargetYaw+=.075*settings.arrowTurn;
-  // Up raises the camera; Down lowers it.
-  if(e.code==="ArrowUp")cameraTargetPitch=Math.min(Math.PI/2,cameraTargetPitch+.045*settings.arrowTurn);
-  if(e.code==="ArrowDown")cameraTargetPitch=Math.max(.45,cameraTargetPitch-.06*settings.arrowTurn);
+  if(e.code==="ArrowLeft"||e.code==="Numpad4")cameraTargetYaw-=.075*settings.arrowTurn;
+  if(e.code==="ArrowRight"||e.code==="Numpad6")cameraTargetYaw+=.075*settings.arrowTurn;
+  // Up / Numpad 8 raises the camera; Down / Numpad 5 lowers it.
+  if(e.code==="ArrowUp"||e.code==="Numpad8")cameraTargetPitch=Math.min(Math.PI/2,cameraTargetPitch+.045*settings.arrowTurn);
+  if(e.code==="ArrowDown"||e.code==="Numpad5")cameraTargetPitch=Math.max(.45,cameraTargetPitch-.06*settings.arrowTurn);
   return;
  }
  if(e.code==='Space'){
@@ -1770,6 +1772,13 @@ bindRange('chunkSpeed','chunkSpeed','chunkSpeedVal','');
 bindRange('resolution','resolution','resolutionVal','%');
 bindRange('cursorSensitivity','cursorSensitivity','cursorSensitivityVal','×');
 document.addEventListener('keyup',e=>keys[e.code]=false);
+renderer.domElement.addEventListener('wheel',e=>{
+ if(!gameStarted||settingsOpen)return;
+ e.preventDefault();
+ const turnScale=Math.max(.25,Number(settings.arrowTurn)||1);
+ if(e.deltaX)cameraTargetYaw+=Math.max(-120,Math.min(120,e.deltaX))*.0022*turnScale;
+ if(e.deltaY)cameraTargetPitch=Math.max(.45,Math.min(Math.PI/2,cameraTargetPitch-Math.max(-120,Math.min(120,e.deltaY))*.0016*turnScale));
+},{passive:false});
 let cursorX=innerWidth/2,cursorY=innerHeight/2,prevPtrX=null,prevPtrY=null;
 function syncCursorFromScreenPos(x,y){
  cursorX=Math.max(0,Math.min(innerWidth,x));
