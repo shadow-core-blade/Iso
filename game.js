@@ -1650,7 +1650,7 @@ const playButton=document.querySelector('#play'),loadStatus=document.querySelect
 playButton.onclick=()=>{if(!gameReady)return;gameStarted=true;document.querySelector('#start').style.display='none';document.body.classList.add('game-active');document.querySelector('#cross').style.left=(innerWidth/2)+'px';document.querySelector('#cross').style.top=(innerHeight/2)+'px';document.querySelector('#cross').style.display='block'};
 const panel=document.querySelector('#settings');
 let lastJumpTapAt=0;
-function toggleSettings(){settingsOpen=!settingsOpen;isMiningHeld=false;lastJumpTapAt=0;panel.classList.toggle('open',settingsOpen);document.querySelector('#cross').style.display=gameStarted&&!settingsOpen?'block':'none'}
+function toggleSettings(){settingsOpen=!settingsOpen;isMiningHeld=false;lastJumpTapAt=0;panel.classList.toggle('open',settingsOpen);document.querySelector('#cross').style.display=gameStarted&&!settingsOpen?'block':'none';if(!settingsOpen)hideGpCursor();else if(gpCursorConnected)showGpCursorAtPanelCenter()}
 function enableFly(){fly=true;vy=0;grounded=false}
 function disableFly(){fly=false;vy=0}
 function toggleFly(){if(fly)disableFly();else enableFly()}
@@ -1884,19 +1884,140 @@ function gpJustPressed(gp,key,idx,threshold=.35){
  gpPrevButtons.set(key,now);
  return now&&!prev;
 }
+const gpCursorEl=document.getElementById('gpCursor');
+let gpCursorX=innerWidth/2,gpCursorY=innerHeight/2,gpCursorVisible=false,gpCursorConnected=false;
+let gpHoverEl=null,gpGrabbedRange=null,gpNavRepeatAt=0,gpAdjustRepeatAt=0;
+function setGpHover(el){
+ if(gpHoverEl===el)return;
+ if(gpHoverEl)gpHoverEl.classList.remove('gp-hover');
+ gpHoverEl=el;
+ if(gpHoverEl)gpHoverEl.classList.add('gp-hover');
+}
+function releaseGpGrab(){
+ if(gpGrabbedRange){
+  gpGrabbedRange.classList.remove('gp-grabbed');
+  gpGrabbedRange.dispatchEvent(new Event('change',{bubbles:true}));
+  gpGrabbedRange=null;
+ }
+ if(gpCursorEl)gpCursorEl.classList.remove('gp-grabbing');
+}
+function hideGpCursor(){
+ releaseGpGrab();
+ setGpHover(null);
+ gpCursorVisible=false;
+ if(gpCursorEl)gpCursorEl.style.display='none';
+}
+function showGpCursorAtPanelCenter(){
+ if(!panel||!settingsOpen)return;
+ const r=panel.getBoundingClientRect();
+ if(!r.width||!r.height)return;
+ gpCursorX=r.left+r.width*.5;
+ gpCursorY=r.top+Math.min(r.height*.32,120);
+ gpCursorVisible=true;
+ if(gpCursorEl){
+  gpCursorEl.style.display='block';
+  gpCursorEl.style.transform=`translate(${Math.round(gpCursorX-3)}px,${Math.round(gpCursorY-2)}px)`;
+ }
+ updateGpSettingsHover();
+}
+function getGpSettingsControls(){
+ if(!panel)return [];
+ return [...panel.querySelectorAll('button, input[type=range], input[type=checkbox]')].filter(el=>{
+  const r=el.getBoundingClientRect();
+  return r.width>0&&r.height>0;
+ });
+}
+function resolveGpControlAt(x,y){
+ if(!panel)return null;
+ let el=document.elementFromPoint(x,y);
+ if(!el||!panel.contains(el))return null;
+ const direct=el.closest('button, input[type=range], input[type=checkbox]');
+ if(direct&&panel.contains(direct))return direct;
+ const lbl=el.closest('label');
+ if(lbl&&panel.contains(lbl)){
+  const inner=lbl.querySelector('input[type=range], input[type=checkbox], button');
+  if(inner)return inner;
+ }
+ return null;
+}
+function updateGpSettingsHover(){
+ if(!settingsOpen||!gpCursorVisible){setGpHover(null);return}
+ setGpHover(resolveGpControlAt(gpCursorX,gpCursorY));
+}
+function moveGpCursorToControl(el){
+ if(!el||!panel)return;
+ el.scrollIntoView({block:'nearest'});
+ const r=el.getBoundingClientRect();
+ const pr=panel.getBoundingClientRect();
+ gpCursorX=Math.max(pr.left+8,Math.min(pr.right-8,r.left+r.width*.5));
+ gpCursorY=Math.max(pr.top+8,Math.min(pr.bottom-8,r.top+r.height*.5));
+ gpCursorVisible=true;
+ if(gpCursorEl){
+  gpCursorEl.style.display='block';
+  gpCursorEl.style.transform=`translate(${Math.round(gpCursorX-3)}px,${Math.round(gpCursorY-2)}px)`;
+ }
+ setGpHover(el);
+}
+function applyGpRangeValue(el,nextVal){
+ const min=Number(el.min)||0,max=Number(el.max)||100;
+ const step=Number(el.step)||1;
+ const clamped=Math.max(min,Math.min(max,nextVal));
+ const snapped=Math.round((clamped-min)/step)*step+min;
+ const decimals=(String(step).split('.')[1]||'').length;
+ const finalVal=Number(Math.max(min,Math.min(max,snapped)).toFixed(decimals));
+ if(Number(el.value)!==finalVal){
+  el.value=String(finalVal);
+  el.dispatchEvent(new Event('input',{bubbles:true}));
+ }
+}
+function setGpRangeFromCursorX(el){
+ const r=el.getBoundingClientRect();
+ if(r.width<=0)return;
+ const frac=Math.max(0,Math.min(1,(gpCursorX-r.left)/r.width));
+ const min=Number(el.min)||0,max=Number(el.max)||100;
+ applyGpRangeValue(el,min+(max-min)*frac);
+}
+function activateGpHovered(){
+ if(!gpHoverEl)return;
+ if(gpHoverEl.tagName==='BUTTON'){
+  gpHoverEl.click();
+  updateGpSettingsHover();
+ }else if(gpHoverEl.type==='checkbox'){
+  gpHoverEl.checked=!gpHoverEl.checked;
+  gpHoverEl.dispatchEvent(new Event('change',{bubbles:true}));
+ }else if(gpHoverEl.type==='range'){
+  if(gpGrabbedRange===gpHoverEl){
+   releaseGpGrab();
+  }else{
+   releaseGpGrab();
+   gpGrabbedRange=gpHoverEl;
+   gpGrabbedRange.classList.add('gp-grabbed');
+   if(gpCursorEl)gpCursorEl.classList.add('gp-grabbing');
+   setGpRangeFromCursorX(gpGrabbedRange);
+  }
+ }
+}
 function clearGamepadState(){
  gpMoveX=0;gpMoveY=0;gpJumpHeld=false;gpDownHeld=false;gpMineHeld=false;gpPlaceHeld=false;
+ gpCursorConnected=false;
  gpPrevButtons.clear();
+ hideGpCursor();
 }
 addEventListener('gamepaddisconnected',clearGamepadState);
 addEventListener('blur',clearGamepadState);
+if(panel){
+ panel.addEventListener('pointermove',e=>{
+  if(e.pointerType==='mouse'&&gpCursorVisible&&!gpGrabbedRange)hideGpCursor();
+ });
+}
 function updateGamepad(dt,now){
  if(typeof navigator==='undefined'||typeof navigator.getGamepads!=='function')return;
  let pads;
  try{pads=navigator.getGamepads()}catch{return}
  let gp=null;
  if(pads)for(let i=0;i<pads.length;i++){if(pads[i]&&pads[i].connected){gp=pads[i];break}}
- if(!gp){gpMoveX=0;gpMoveY=0;gpJumpHeld=false;gpDownHeld=false;gpMineHeld=false;gpPlaceHeld=false;return}
+ if(!gp){gpMoveX=0;gpMoveY=0;gpJumpHeld=false;gpDownHeld=false;gpMineHeld=false;gpPlaceHeld=false;gpCursorConnected=false;return}
+ gpCursorConnected=true;
  const safeDt=Math.min(Math.max(dt,0),.05);
  const id=gp.index??0;
  // Start screen: A or Start launches the game once loaded.
@@ -1916,8 +2037,14 @@ function updateGamepad(dt,now){
   if(gameReady&&(btnAJust||btnStartJust))playButton.onclick();
   return;
  }
- // Select / Start toggle settings; B closes settings when open.
- if(btnSelectJust||btnStartJust||(settingsOpen&&btnBJust)){
+ // Select / Start toggle settings; B releases slider grab first, otherwise goes back / closes settings.
+ if(btnSelectJust||btnStartJust){
+  toggleSettings();
+  gpMoveX=0;gpMoveY=0;gpJumpHeld=false;gpDownHeld=false;gpMineHeld=false;gpPlaceHeld=false;
+  return;
+ }
+ if(settingsOpen&&btnBJust){
+  if(gpGrabbedRange){releaseGpGrab();return}
   toggleSettings();
   gpMoveX=0;gpMoveY=0;gpJumpHeld=false;gpDownHeld=false;gpMineHeld=false;gpPlaceHeld=false;
   return;
@@ -1926,8 +2053,68 @@ function updateGamepad(dt,now){
  const [rx,ry]=applyRadialDeadzone(gp.axes[2]||0,gp.axes[3]||0,.18);
  if(settingsOpen){
   gpMoveX=0;gpMoveY=0;gpJumpHeld=false;gpDownHeld=false;gpMineHeld=false;gpPlaceHeld=false;
-  const scrollDir=(gpPressed(gp,13)?1:0)-(gpPressed(gp,12)?1:0)+ly;
-  if(Math.abs(scrollDir)>.05&&panel)panel.scrollTop+=scrollDir*420*safeDt;
+  const moveX=Math.abs(lx)>=Math.abs(rx)?lx:rx;
+  const moveY=Math.abs(ly)>=Math.abs(ry)?ly:ry;
+  const dUp=gpPressed(gp,12),dDown=gpPressed(gp,13),dLeft=gpPressed(gp,14),dRight=gpPressed(gp,15);
+  if(!gpCursorVisible&&(Math.abs(moveX)>.05||Math.abs(moveY)>.05||dUp||dDown||dLeft||dRight||btnAJust)){
+   showGpCursorAtPanelCenter();
+  }
+  if(panel&&(Math.abs(moveX)>.01||Math.abs(moveY)>.01)){
+   const pr=panel.getBoundingClientRect();
+   const speed=420*safeDt;
+   gpCursorX=Math.max(pr.left+6,Math.min(pr.right-6,gpCursorX+moveX*speed));
+   gpCursorY=Math.max(pr.top+6,Math.min(pr.bottom-6,gpCursorY+moveY*speed));
+   // Auto-scroll Settings when the virtual cursor nears the top or bottom edge.
+   const edge=40;
+   if(gpCursorY<pr.top+edge&&moveY<0)panel.scrollTop+=moveY*380*safeDt;
+   else if(gpCursorY>pr.bottom-edge&&moveY>0)panel.scrollTop+=moveY*380*safeDt;
+   if(gpCursorEl){
+    gpCursorEl.style.display='block';
+    gpCursorEl.style.transform=`translate(${Math.round(gpCursorX-3)}px,${Math.round(gpCursorY-2)}px)`;
+   }
+   if(gpGrabbedRange){
+    setGpRangeFromCursorX(gpGrabbedRange);
+   }else{
+    updateGpSettingsHover();
+   }
+  }
+  // D-Pad Up / Down jumps between interactive controls cleanly.
+  if((dUp||dDown)&&now>=gpNavRepeatAt){
+   const controls=getGpSettingsControls();
+   if(controls.length){
+    releaseGpGrab();
+    let idx=gpHoverEl?controls.indexOf(gpHoverEl):-1;
+    if(idx<0)idx=dDown?0:controls.length-1;
+    else idx=(idx+(dDown?1:-1)+controls.length)%controls.length;
+    moveGpCursorToControl(controls[idx]);
+   }
+   gpNavRepeatAt=now+(gpNavRepeatAt===0?240:130);
+  }else if(!dUp&&!dDown){
+   gpNavRepeatAt=0;
+  }
+  // D-Pad Left / Right adjusts the hovered slider or steps between buttons in a group.
+  if((dLeft||dRight)&&now>=gpAdjustRepeatAt){
+   const target=gpGrabbedRange||gpHoverEl;
+   if(target&&target.type==='range'){
+    const step=Number(target.step)||1;
+    const dir=dRight?1:-1;
+    applyGpRangeValue(target,Number(target.value)+dir*step);
+    gpAdjustRepeatAt=now+(gpAdjustRepeatAt===0?220:70);
+   }else if(target&&target.tagName==='BUTTON'){
+    const row=target.parentElement;
+    const rowBtns=row?[...row.querySelectorAll('button')]:[];
+    const bi=rowBtns.indexOf(target);
+    if(rowBtns.length>1&&bi>=0){
+     const next=rowBtns[(bi+(dRight?1:-1)+rowBtns.length)%rowBtns.length];
+     next.click();
+     moveGpCursorToControl(next);
+    }
+    gpAdjustRepeatAt=now+220;
+   }
+  }else if(!dLeft&&!dRight){
+   gpAdjustRepeatAt=0;
+  }
+  if(btnAJust)activateGpHovered();
   return;
  }
  // Left joystick -> player movement (camera-relative).
