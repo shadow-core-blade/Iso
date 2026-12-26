@@ -54,6 +54,7 @@ const miningUniforms={
  uCaveOccludeActive:{value:0},
  uTransparencyOpacity:{value:settings.transparencyOpacity/100},
  uTransparencyRadius:{value:settings.transparencyRadius??3},
+ uOutlineWidth:{value:settings.outlineWidth??0.08},
  uToCam:{value:new THREE.Vector3(0.5,0.7,0.5).normalize()},
  uPlayerCenter:{value:new THREE.Vector3(0,0,0)}
 };
@@ -96,27 +97,16 @@ bool isOutsideCaveSlice(vec3 wp, vec3 rawNormal) {
  vec2 deltaXZ = blockCenter.xz - uPlayerWorld.xz;
  if (abs(deltaXZ.x) > uCaveRadius + 0.502 || abs(deltaXZ.y) > uCaveRadius + 0.502) return true;
  if (blockCenter.y < uFeetY - uCaveDepth - 0.502 || blockCenter.y > uFeetY + uCaveHeight + 0.502) return true;
- // In M mining mode, cleanly remove whole blocks on the camera side and overhead between camera and player.
+ // In M mining mode, cleanly remove whole blocks on the camera side without ever cutting background blocks behind the player.
  if (voxel.y >= floor(uFeetY + 0.05)) {
   float horizFront = dot(deltaXZ, uCamHoriz);
   if (horizFront < 0.15) return true;
-  vec3 v = blockCenter - uPlayerCenter;
-  float t = dot(v, uToCam);
-  if (t > 0.08) {
-   vec3 perp = v - uToCam * t;
-   float r = max(2.2, uTransparencyRadius);
-   if (dot(perp, perp) < r * r) return true;
-  }
  }
  return false;
 }
 
-float ign(vec2 p) {
- return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
-}
-
-bool isCameraSideOccluded(vec3 wp, vec3 rawNormal, bool isOutline) {
- if (uCaveOccludeActive < 0.5) return false;
+ bool isCameraSideOccluded(vec3 wp, vec3 rawNormal, bool isOutline) {
+ if (uMiningActive >= 0.5 || uCaveOccludeActive < 0.5) return false;
  // uTransparencyOpacity: 0.0 = 0% transparent (solid), 1.0 = 100% transparent (hidden).
  if (uTransparencyOpacity <= 0.001) return false;
  vec3 nRaw = normalize(rawNormal);
@@ -124,16 +114,27 @@ bool isCameraSideOccluded(vec3 wp, vec3 rawNormal, bool isOutline) {
  // Never hide floor blocks at or below the player's feet.
  if (voxel.y < floor(uFeetY + 0.05)) return false;
  vec3 blockCenter = voxel + 0.5;
+ // Never hide background blocks behind the player.
+ vec2 deltaXZ = blockCenter.xz - uPlayerWorld.xz;
+ float horizFront = dot(deltaXZ, uCamHoriz);
+ if (horizFront > 0.15) return false;
  vec3 v = blockCenter - uPlayerCenter;
  float t = dot(v, uToCam);
- if (t <= 0.05 || t > 14.0) return false;
+ if (isOutline) {
+  if (dot(wp.xz - uPlayerWorld.xz, uCamHoriz) > 0.15) return false;
+  vec3 vo = wp - uPlayerCenter;
+  float to = dot(vo, uToCam);
+  if (to <= 0.05) return false;
+  vec3 po = vo - uToCam * to;
+  float ro = max(1.0, uTransparencyRadius) - 0.02;
+  return dot(po, po) < ro * ro;
+ }
+ if (t <= 0.05) return false;
  vec3 perp = v - uToCam * t;
  float distSq = dot(perp, perp);
  float r = max(1.0, uTransparencyRadius);
  if (distSq >= r * r) return false;
- if (uTransparencyOpacity >= 0.999) return true;
- if (isOutline) return uTransparencyOpacity > 0.45;
- return ign(gl_FragCoord.xy) < uTransparencyOpacity;
+ return true;
 }
 `;
 const lightAtlasHelpers=`
@@ -1054,32 +1055,27 @@ function isInsideCaveSlice(hit){
  if(vy0>=Math.floor(feetY+.05)){
   const front=(cx-miningUniforms.uPlayerWorld.value.x)*miningUniforms.uCamHoriz.value.x+(cz-miningUniforms.uPlayerWorld.value.z)*miningUniforms.uCamHoriz.value.y;
   if(front<.15)return false;
-  const pc=miningUniforms.uPlayerCenter.value,tc=miningUniforms.uToCam.value;
-  const vx=cx-pc.x,vy=cy-pc.y,vz=cz-pc.z;
-  const t=vx*tc.x+vy*tc.y+vz*tc.z;
-  if(t>.08){
-   const px=vx-tc.x*t,py=vy-tc.y*t,pz=vz-tc.z*t;
-   const tr=Math.max(2.2,miningUniforms.uTransparencyRadius.value);
-   if(px*px+py*py+pz*pz<tr*tr)return false;
-  }
  }
  return true;
 }
 function isCameraSideHiddenJS(hit){
- if(caveOccludeTarget<.5||!hit)return false;
+ if(miningMode||caveOccludeTarget<.5||!hit)return false;
  if(miningUniforms.uTransparencyOpacity.value<=.45)return false;
  const [vx0,vy0,vz0]=getHitVoxel(hit);
  if(vy0<Math.floor(miningUniforms.uFeetY.value+.05))return false;
+ const pw=miningUniforms.uPlayerWorld.value,ch=miningUniforms.uCamHoriz.value;
+ if((vx0+.5-pw.x)*ch.x+(vz0+.5-pw.z)*ch.y>.15)return false;
  const pc=miningUniforms.uPlayerCenter.value,tc=miningUniforms.uToCam.value;
  const vx=(vx0+.5)-pc.x,vy=(vy0+.5)-pc.y,vz=(vz0+.5)-pc.z;
  const t=vx*tc.x+vy*tc.y+vz*tc.z;
- if(t<=.05||t>14)return false;
+ if(t<=.05)return false;
  const px=vx-tc.x*t,py=vy-tc.y*t,pz=vz-tc.z*t;
  const tr=Math.max(1,miningUniforms.uTransparencyRadius.value);
  return px*px+py*py+pz*pz<tr*tr;
 }
 function isRayBlockedTowardCam(ox,oy,oz,tc){
- for(let s=.2;s<=14;s+=.35){
+ const maxS=Math.min(cameraDistance,220);
+ for(let s=.2;s<=maxS;s+=.4){
   const by=Math.floor(oy+tc.y*s);
   if(by>MAX)break;
   if(by<=MIN_Y)continue;
@@ -1092,24 +1088,212 @@ function checkCameraSideBlocked(){
  let rx=-tc.z,rz=tc.x;
  const rLen=Math.hypot(rx,rz);
  if(rLen>1e-4){rx/=rLen;rz/=rLen}else{rx=1;rz=0}
+ // Only trigger transparency when the ENTIRE player (head, shoulders, chest, and legs) is blocked.
+ // If the head or upper body is still visible above a 1-block cover, keep every block solid.
  const rays=[
-  [player.x,player.y+.16,player.z],
+  [player.x,player.y+.18,player.z],
+  [player.x-rx*.18,player.y+.05,player.z-rz*.18],
+  [player.x+rx*.18,player.y+.05,player.z+rz*.18],
   [player.x,player.y-.45,player.z],
-  [player.x,player.y-.98,player.z],
-  [player.x-rx*.24,player.y-.45,player.z-rz*.24],
-  [player.x+rx*.24,player.y-.45,player.z+rz*.24]
+  [player.x-rx*.2,player.y-.45,player.z-rz*.2],
+  [player.x+rx*.2,player.y-.45,player.z+rz*.2],
+  [player.x,player.y-.98,player.z]
  ];
  for(let i=0;i<rays.length;i++){
-  if(isRayBlockedTowardCam(rays[i][0],rays[i][1],rays[i][2],tc))return true;
+  if(!isRayBlockedTowardCam(rays[i][0],rays[i][1],rays[i][2],tc))return false;
  }
- return false;
+ return true;
+}
+const culledBlockVert=`
+varying vec3 vColor;
+varying vec3 vNormalDir;
+varying vec3 vWorldPos;
+varying float vSkyLight;
+void main() {
+ vColor = color;
+ vSkyLight = aSkyLight;
+ vNormalDir = normalize(mat3(modelMatrix) * normal);
+ vec4 worldPosition = modelMatrix * vec4(position, 1.0);
+ vWorldPos = worldPosition.xyz;
+ gl_Position = projectionMatrix * viewMatrix * worldPosition;
+}
+`;
+function makeCulledBlockMaterial(isTransparent){
+ const m=new THREE.ShaderMaterial({
+  vertexColors:true,
+  transparent:isTransparent,
+  depthTest:true,
+  depthWrite:!isTransparent,
+  side:THREE.FrontSide,
+  polygonOffset:!isTransparent,
+  polygonOffsetFactor:isTransparent?0:1,
+  polygonOffsetUnits:isTransparent?0:1,
+  vertexShader:'attribute float aSkyLight;\n'+culledBlockVert,
+  fragmentShader:`
+${terrainLightingHelpers}
+uniform float uTransparencyOpacity;
+void main() {
+ vec3 lit = computeVoxelLight(vColor, vNormalDir, vWorldPos, vSkyLight);
+ float alpha = ${isTransparent?'clamp(1.0 - uTransparencyOpacity, 0.0, 1.0)':'1.0'};
+ gl_FragColor = vec4(lit, alpha);
+ #include <colorspace_fragment>
+}
+`
+ });
+ m.uniforms=miningUniforms;
+ return m;
+}
+const transGeom=new THREE.BufferGeometry();
+const transMesh=new THREE.Mesh(transGeom,makeCulledBlockMaterial(true));
+transMesh.visible=false;transMesh.frustumCulled=false;transMesh.renderOrder=2;
+worldRoot.add(transMesh);
+let cachedTransMeshKey='',cachedSkyMapEditVer=-1;
+const transSkyCache=new Map();
+function getTransSkyLight(x,y,z){
+ if(cachedSkyMapEditVer!==worldEditVersion){transSkyCache.clear();cachedSkyMapEditVer=worldEditVersion}
+ const k=key(x,y,z);
+ let v=transSkyCache.get(k);
+ if(v===undefined){v=worldSkyLightAt(x,y,z);transSkyCache.set(k,v)}
+ return v;
+}
+function pushCulledBlockFace(buf,bx,by,bz,fi,type,skyLight){
+ const f=faces[fi],n=f.d,fv=f.v;
+ const shade=n[1]===1?1.13:n[1]===-1?.65:n[0]!==0?.83:.92;
+ const col=colors[type]||colors.stone;
+ const addQ=(pts,c)=>{
+  const base=buf.vCount;
+  for(let i=0;i<4;i++){
+   buf.pos.push(bx+pts[i][0],by+pts[i][1],bz+pts[i][2]);
+   buf.norm.push(n[0],n[1],n[2]);
+   buf.col.push(c.r*shade,c.g*shade,c.b*shade);
+   buf.sky.push(skyLight);
+  }
+  buf.idx.push(base,base+1,base+2,base,base+2,base+3);
+  buf.vCount+=4;
+ };
+ if(type==='grass'&&n[1]===0){
+  const lowerPts=fv.map(p=>[p[0],Math.min(p[1],.75),p[2]]);
+  const upperPts=fv.map(p=>[p[0],Math.max(p[1],.75),p[2]]);
+  addQ(lowerPts,colors.dirt);
+  addQ(upperPts,colors.grass);
+ }else{
+  addQ(fv,col);
+ }
+}
+function uploadCulledGeom(geom,buf){
+ if(!buf.vCount){return false}
+ geom.setAttribute('position',new THREE.Float32BufferAttribute(buf.pos,3));
+ geom.setAttribute('normal',new THREE.Float32BufferAttribute(buf.norm,3));
+ geom.setAttribute('color',new THREE.Float32BufferAttribute(buf.col,3));
+ geom.setAttribute('aSkyLight',new THREE.Float32BufferAttribute(buf.sky,1));
+ geom.setIndex(buf.idx);
+ geom.computeBoundingSphere();
+ return true;
+}
+function rebuildAutoTransparencyMeshes(){
+ const amount=miningUniforms.uTransparencyOpacity.value;
+ if(miningMode||!settings.autoBlockTransparency||caveOccludeTarget<.5||amount<=.001||amount>=.999){
+  transMesh.visible=false;
+  return;
+ }
+ const r=Math.max(1,Math.min(12,Number(settings.transparencyRadius)||3));
+ // Render smooth transparent faces for nearby blocks while the shader cuts the entire sightline even in deep caves.
+ const maxT=16;
+ const pc=miningUniforms.uPlayerCenter.value,tc=miningUniforms.uToCam.value;
+ const minVoxelY=Math.floor(miningUniforms.uFeetY.value+.05);
+ const rSq=r*r;
+ const transList=[],removedSet=new Set();
+ const ax=Math.abs(tc.x),ay=Math.abs(tc.y),az=Math.abs(tc.z);
+ const pw=miningUniforms.uPlayerWorld.value,ch=miningUniforms.uCamHoriz.value;
+ const checkVoxel=(bx,by,bz)=>{
+  if(by<minVoxelY||by<MIN_Y||by>MAX)return;
+  if((bx+.5-pw.x)*ch.x+(bz+.5-pw.z)*ch.y>.15)return;
+  const vx=(bx+.5)-pc.x,vy=(by+.5)-pc.y,vz=(bz+.5)-pc.z;
+  const t=vx*tc.x+vy*tc.y+vz*tc.z;
+  if(t<=.05||t>maxT)return;
+  const px=vx-tc.x*t,py=vy-tc.y*t,pz=vz-tc.z*t;
+  if(px*px+py*py+pz*pz>=rSq)return;
+  const type=block(bx,by,bz);
+  if(!type)return;
+  removedSet.add(key(bx,by,bz));
+  transList.push({x:bx,y:by,z:bz,t,type});
+ };
+ const tMin=.05,tMax=maxT;
+ if(ax>=ay&&ax>=az){
+  const p0=pc.x+tc.x*tMin,p1=pc.x+tc.x*tMax;
+  const xStart=Math.floor(Math.min(p0,p1)-r-.6),xEnd=Math.floor(Math.max(p0,p1)+r+.6);
+  const padY=Math.ceil(r*Math.sqrt(1+ay*ay/(ax*ax))+.6);
+  const padZ=Math.ceil(r*Math.sqrt(1+az*az/(ax*ax))+.6);
+  for(let bx=xStart;bx<=xEnd;bx++){
+   const tEst=((bx+.5)-pc.x)/tc.x;
+   if(tEst<-r-1||tEst>maxT+r+1)continue;
+   const tClamped=Math.max(tMin,Math.min(tMax,tEst));
+   const cy=pc.y+tc.y*tClamped,cz=pc.z+tc.z*tClamped;
+   const y0=Math.max(minVoxelY,MIN_Y,Math.floor(cy-padY)),y1=Math.min(MAX,Math.ceil(cy+padY));
+   const z0=Math.floor(cz-padZ),z1=Math.ceil(cz+padZ);
+   for(let by=y0;by<=y1;by++)for(let bz=z0;bz<=z1;bz++)checkVoxel(bx,by,bz);
+  }
+ }else if(ay>=az){
+  const p0=pc.y+tc.y*tMin,p1=pc.y+tc.y*tMax;
+  const yStart=Math.max(minVoxelY,MIN_Y,Math.floor(Math.min(p0,p1)-r-.6)),yEnd=Math.min(MAX,Math.floor(Math.max(p0,p1)+r+.6));
+  const padX=Math.ceil(r*Math.sqrt(1+ax*ax/(ay*ay))+.6);
+  const padZ=Math.ceil(r*Math.sqrt(1+az*az/(ay*ay))+.6);
+  for(let by=yStart;by<=yEnd;by++){
+   const tEst=((by+.5)-pc.y)/tc.y;
+   if(tEst<-r-1||tEst>maxT+r+1)continue;
+   const tClamped=Math.max(tMin,Math.min(tMax,tEst));
+   const cx=pc.x+tc.x*tClamped,cz=pc.z+tc.z*tClamped;
+   const x0=Math.floor(cx-padX),x1=Math.ceil(cx+padX);
+   const z0=Math.floor(cz-padZ),z1=Math.ceil(cz+padZ);
+   for(let bx=x0;bx<=x1;bx++)for(let bz=z0;bz<=z1;bz++)checkVoxel(bx,by,bz);
+  }
+ }else{
+  const p0=pc.z+tc.z*tMin,p1=pc.z+tc.z*tMax;
+  const zStart=Math.floor(Math.min(p0,p1)-r-.6),zEnd=Math.floor(Math.max(p0,p1)+r+.6);
+  const padX=Math.ceil(r*Math.sqrt(1+ax*ax/(az*az))+.6);
+  const padY=Math.ceil(r*Math.sqrt(1+ay*ay/(az*az))+.6);
+  for(let bz=zStart;bz<=zEnd;bz++){
+   const tEst=((bz+.5)-pc.z)/tc.z;
+   if(tEst<-r-1||tEst>maxT+r+1)continue;
+   const tClamped=Math.max(tMin,Math.min(tMax,tEst));
+   const cx=pc.x+tc.x*tClamped,cy=pc.y+tc.y*tClamped;
+   const x0=Math.floor(cx-padX),x1=Math.ceil(cx+padX);
+   const y0=Math.max(minVoxelY,MIN_Y,Math.floor(cy-padY)),y1=Math.min(MAX,Math.ceil(cy+padY));
+   for(let bx=x0;bx<=x1;bx++)for(let by=y0;by<=y1;by++)checkVoxel(bx,by,bz);
+  }
+ }
+ // Sort back-to-front so transparent outer faces blend cleanly over the player.
+ transList.sort((a,b)=>b.t-a.t);
+ const transBuf={pos:[],norm:[],col:[],sky:[],idx:[],vCount:0};
+ const baseSky=Math.max(0,Math.min(1,cachedSkyTarget));
+ for(let i=0;i<transList.length;i++){
+  const item=transList[i];
+  for(let fi=0;fi<6;fi++){
+   const d=faces[fi].d;
+   const nx=item.x+d[0],ny=item.y+d[1],nz=item.z+d[2];
+   if(ny<MIN_Y||ny>MAX){
+    pushCulledBlockFace(transBuf,item.x,item.y,item.z,fi,item.type,baseSky);
+    continue;
+   }
+   const nk=key(nx,ny,nz);
+   // Skip internal shared faces between adjacent transparent blocks so there is zero X-ray clutter.
+   if(removedSet.has(nk))continue;
+   if(block(nx,ny,nz)===null){
+    const fSky=Math.max(baseSky,getTransSkyLight(nx,ny,nz));
+    pushCulledBlockFace(transBuf,item.x,item.y,item.z,fi,item.type,fSky);
+   }
+  }
+ }
+ transMesh.visible=uploadCulledGeom(transGeom,transBuf);
 }
 function updateCameraOcclusion(){
- if(!settings.autoBlockTransparency){
+ if(miningMode||!settings.autoBlockTransparency){
   caveOccludeTarget=0;
   smoothCaveOcclude=0;
   cachedOccludeKey='';
+  cachedTransMeshKey='';
   miningUniforms.uCaveOccludeActive.value=0;
+  transMesh.visible=false;
   return;
  }
  const oKey=Math.floor(player.x*2)+','+Math.floor(player.y*2)+','+Math.floor(player.z*2)+','+Math.round(cameraYaw*24)+','+Math.round(cameraPitch*24)+':'+worldEditVersion;
@@ -1119,6 +1303,11 @@ function updateCameraOcclusion(){
  }
  smoothCaveOcclude=caveOccludeTarget;
  miningUniforms.uCaveOccludeActive.value=smoothCaveOcclude;
+ const mKey=oKey+'|'+smoothCaveOcclude+'|'+(settings.transparencyRadius??3)+'|'+(settings.transparencyOpacity??70)+'|'+Math.round(cachedSkyTarget*10);
+ if(mKey!==cachedTransMeshKey){
+  cachedTransMeshKey=mKey;
+  rebuildAutoTransparencyMeshes();
+ }
 }
 function refreshTarget(){
  ray.far=cameraDistance+CH*2;
@@ -1520,9 +1709,9 @@ function applyAutoTransparency(enabled){
 autoTransButtons.forEach(btn=>btn.addEventListener('click',()=>applyAutoTransparency(btn.dataset.autoTransparency==='on')));
 applyAutoTransparency(settings.autoBlockTransparency);
 const transOpacityEl=document.getElementById('transparencyOpacity'),transOpacityVal=document.getElementById('transparencyOpacityVal');
-if(transOpacityEl){const applyTransOpacity=()=>{const pct=Math.max(0,Math.min(100,Number(transOpacityEl.value)||0));settings.transparencyOpacity=pct;miningUniforms.uTransparencyOpacity.value=pct/100;if(transOpacityVal)transOpacityVal.value=pct+'%'};transOpacityEl.value=String(settings.transparencyOpacity??100);applyTransOpacity();transOpacityEl.addEventListener('input',applyTransOpacity)}
+if(transOpacityEl){const applyTransOpacity=()=>{const pct=Math.max(0,Math.min(100,Number(transOpacityEl.value)||0));settings.transparencyOpacity=pct;miningUniforms.uTransparencyOpacity.value=pct/100;cachedTransMeshKey='';if(transOpacityVal)transOpacityVal.value=pct+'%'};transOpacityEl.value=String(settings.transparencyOpacity??70);applyTransOpacity();transOpacityEl.addEventListener('input',applyTransOpacity)}
 const transRadiusEl=document.getElementById('transparencyRadius'),transRadiusVal=document.getElementById('transparencyRadiusVal');
-if(transRadiusEl){const applyTransRadius=()=>{const r=Math.max(1,Math.min(12,Number(transRadiusEl.value)||3));settings.transparencyRadius=r;miningUniforms.uTransparencyRadius.value=r;if(transRadiusVal)transRadiusVal.value=r+' blocks'};transRadiusEl.value=String(settings.transparencyRadius??3);applyTransRadius();transRadiusEl.addEventListener('input',applyTransRadius)}
+if(transRadiusEl){const applyTransRadius=()=>{const r=Math.max(1,Math.min(12,Number(transRadiusEl.value)||3));settings.transparencyRadius=r;miningUniforms.uTransparencyRadius.value=r;cachedTransMeshKey='';if(transRadiusVal)transRadiusVal.value=r+' blocks'};transRadiusEl.value=String(settings.transparencyRadius??3);applyTransRadius();transRadiusEl.addEventListener('input',applyTransRadius)}
 const cursorOutlineEl=document.getElementById('cursorOutline'),cursorOutlineVal=document.getElementById('cursorOutlineVal');
 function applyCursorOutlineValue(rawVal){
  const w=Math.max(0,Math.min(10,Math.round((Number(rawVal)||0)*10)/10));
@@ -1538,7 +1727,7 @@ if(cursorSizeEl){const applyCursorSize=(autoOutline=false)=>{const size=Math.max
 const invertCursorEl=document.getElementById('invertCursor');
 if(invertCursorEl){const applyInvertCursor=()=>{settings.invertCursor=Boolean(invertCursorEl.checked);if(crossEl)crossEl.classList.toggle('inverted',settings.invertCursor)};invertCursorEl.checked=Boolean(settings.invertCursor);applyInvertCursor();invertCursorEl.addEventListener('change',applyInvertCursor)}
 const outlineWidthEl=document.getElementById('outlineWidth'),outlineWidthVal=document.getElementById('outlineWidthVal');
-if(outlineWidthEl){const applyOutlineWidth=()=>{settings.outlineWidth=Number(outlineWidthEl.value);if(outlineWidthVal)outlineWidthVal.value=settings.outlineWidth.toFixed(2)};outlineWidthEl.value=String(settings.outlineWidth);applyOutlineWidth();outlineWidthEl.addEventListener('input',applyOutlineWidth);outlineWidthEl.addEventListener('change',rebuildLoadedChunks)}
+if(outlineWidthEl){const applyOutlineWidth=()=>{settings.outlineWidth=Number(outlineWidthEl.value);miningUniforms.uOutlineWidth.value=settings.outlineWidth;if(outlineWidthVal)outlineWidthVal.value=settings.outlineWidth.toFixed(2)};outlineWidthEl.value=String(settings.outlineWidth);applyOutlineWidth();outlineWidthEl.addEventListener('input',applyOutlineWidth);outlineWidthEl.addEventListener('change',rebuildLoadedChunks)}
 const selectionWidthEl=document.getElementById('selectionWidth'),selectionWidthVal=document.getElementById('selectionWidthVal');
 if(selectionWidthEl){const applySelectionWidth=()=>{settings.selectionWidth=Number(selectionWidthEl.value);if(selectionWidthVal)selectionWidthVal.value=settings.selectionWidth.toFixed(3);updateSelectionThickness()};selectionWidthEl.value=String(settings.selectionWidth);applySelectionWidth();selectionWidthEl.addEventListener('input',applySelectionWidth)}
 bindRange('cameraFov','cameraFov','cameraFovVal','°');

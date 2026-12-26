@@ -18,7 +18,7 @@ export const settings={
  miningRadius:20,
  miningHeight:8,
  autoBlockTransparency:false,
- transparencyOpacity:100,
+ transparencyOpacity:70,
  transparencyRadius:3,
  cursorSize:12,
  cursorOutline:1,
