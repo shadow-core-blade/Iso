@@ -52,6 +52,8 @@ const miningUniforms={
  uLightOrigin:{value:new THREE.Vector3(0,0,0)},
  uLightReady:{value:0},
  uCaveOccludeActive:{value:0},
+ uTransparencyOpacity:{value:settings.transparencyOpacity/100},
+ uTransparencyRadius:{value:settings.transparencyRadius??3},
  uToCam:{value:new THREE.Vector3(0.5,0.7,0.5).normalize()},
  uPlayerCenter:{value:new THREE.Vector3(0,0,0)}
 };
@@ -81,24 +83,42 @@ uniform float uCaveRadius;
 uniform float uCaveHeight;
 uniform float uCaveDepth;
 uniform float uCaveOccludeActive;
+uniform float uTransparencyOpacity;
+uniform float uTransparencyRadius;
 uniform vec3 uToCam;
 uniform vec3 uPlayerCenter;
 
-bool isOutsideCaveSlice(vec3 wp) {
+float ign(vec2 p) {
+ return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+bool isOutsideCaveSlice(vec3 wp, vec3 rawNormal) {
  if (uMiningActive < 0.5) return false;
- vec2 deltaXZ = wp.xz - uPlayerWorld.xz;
- if (abs(deltaXZ.x) > uCaveRadius + 0.002 || abs(deltaXZ.y) > uCaveRadius + 0.002) return true;
- if (wp.y < uFeetY - uCaveDepth - 0.002 || wp.y > uFeetY + uCaveHeight + 0.002) return true;
- // Slice away walls and ceiling on the camera side above the player's feet so only the cave interior shows clearly.
- if (wp.y > uFeetY + 0.05) {
+ vec3 nRaw = normalize(rawNormal);
+ vec3 voxel = floor(wp - nRaw * 0.05);
+ vec3 blockCenter = voxel + 0.5;
+ vec2 deltaXZ = blockCenter.xz - uPlayerWorld.xz;
+ if (abs(deltaXZ.x) > uCaveRadius + 0.502 || abs(deltaXZ.y) > uCaveRadius + 0.502) return true;
+ if (blockCenter.y < uFeetY - uCaveDepth - 0.502 || blockCenter.y > uFeetY + uCaveHeight + 0.502) return true;
+ // In M mining mode, cleanly remove whole blocks on the camera side and overhead between camera and player.
+ if (voxel.y >= floor(uFeetY + 0.05)) {
   float horizFront = dot(deltaXZ, uCamHoriz);
-  if (horizFront < -0.2) return true;
+  if (horizFront < 0.15) return true;
+  vec3 v = blockCenter - uPlayerCenter;
+  float t = dot(v, uToCam);
+  if (t > 0.08) {
+   vec3 perp = v - uToCam * t;
+   float r = max(2.2, uTransparencyRadius);
+   if (dot(perp, perp) < r * r) return true;
+  }
  }
  return false;
 }
 
-bool isCameraSideOccluded(vec3 wp, vec3 rawNormal) {
+bool isCameraSideOccluded(vec3 wp, vec3 rawNormal, bool isOutline) {
  if (uCaveOccludeActive < 0.5) return false;
+ // uTransparencyOpacity: 0.0 = 0% transparent (solid), 1.0 = 100% transparent (hidden).
+ if (uTransparencyOpacity <= 0.001) return false;
  vec3 nRaw = normalize(rawNormal);
  vec3 voxel = floor(wp - nRaw * 0.05);
  // Never hide floor blocks at or below the player's feet.
@@ -106,10 +126,15 @@ bool isCameraSideOccluded(vec3 wp, vec3 rawNormal) {
  vec3 blockCenter = voxel + 0.5;
  vec3 v = blockCenter - uPlayerCenter;
  float t = dot(v, uToCam);
- if (t <= 0.12) return false;
+ if (t <= 0.05) return false;
  vec3 perp = v - uToCam * t;
  float distSq = dot(perp, perp);
- return distSq < 1.92 * 1.92;
+ float r = max(1.0, uTransparencyRadius);
+ if (distSq >= r * r) return false;
+ if (isOutline) return uTransparencyOpacity > 0.45;
+ if (uTransparencyOpacity >= 0.999) return true;
+ float keepAlpha = 1.0 - uTransparencyOpacity;
+ return ign(gl_FragCoord.xy) >= keepAlpha;
 }
 `;
 const lightAtlasHelpers=`
@@ -211,7 +236,7 @@ const mat=new THREE.ShaderMaterial({
 ${caveCutHelpers}
 ${terrainLightingHelpers}
 void main() {
- if (isOutsideCaveSlice(vWorldPos) || isCameraSideOccluded(vWorldPos, vNormalDir)) {
+ if (isOutsideCaveSlice(vWorldPos, vNormalDir) || isCameraSideOccluded(vWorldPos, vNormalDir, false)) {
   discard;
  }
  vec3 lit = computeVoxelLight(vColor, vNormalDir, vWorldPos, vSkyLight);
@@ -247,7 +272,7 @@ uniform float uPlayerLightIntensity;
 varying vec3 vWorldPos;
 varying float vSkyLight;
 void main() {
- if (isOutsideCaveSlice(vWorldPos) || isCameraSideOccluded(vWorldPos, vec3(0.0, 1.0, 0.0))) {
+ if (isOutsideCaveSlice(vWorldPos, vec3(0.0, 1.0, 0.0)) || isCameraSideOccluded(vWorldPos, vec3(0.0, 1.0, 0.0), true)) {
   discard;
  }
  float lightAmt = vSkyLight;
@@ -1011,51 +1036,85 @@ function smoothArrowCamera(dt){
  cameraYaw+=yawDelta*blend;
  cameraPitch+=(cameraTargetPitch-cameraPitch)*blend;
 }
-function isInsideCaveSlice(pt){
- const dx=Math.abs(pt.x-miningUniforms.uPlayerWorld.value.x);
- const dz=Math.abs(pt.z-miningUniforms.uPlayerWorld.value.z);
+function getHitVoxel(hit){
+ const pt=hit.point,n=hit.face?hit.face.normal:null;
+ return [Math.floor(pt.x-(n?n.x*.05:0)),Math.floor(pt.y-(n?n.y*.05:.05)),Math.floor(pt.z-(n?n.z*.05:0))];
+}
+function isInsideCaveSlice(hit){
+ if(!hit)return false;
+ const [vx0,vy0,vz0]=getHitVoxel(hit);
+ const cx=vx0+.5,cy=vy0+.5,cz=vz0+.5;
+ const dx=Math.abs(cx-miningUniforms.uPlayerWorld.value.x);
+ const dz=Math.abs(cz-miningUniforms.uPlayerWorld.value.z);
  const feetY=miningUniforms.uFeetY.value;
  const r=miningUniforms.uCaveRadius.value;
  const h=miningUniforms.uCaveHeight.value;
  const d=miningUniforms.uCaveDepth.value;
- if(dx>r+.002||dz>r+.002)return false;
- if(pt.y<feetY-d-.002||pt.y>feetY+h+.002)return false;
- if(pt.y>feetY+.05){
-  const front=(pt.x-miningUniforms.uPlayerWorld.value.x)*miningUniforms.uCamHoriz.value.x+(pt.z-miningUniforms.uPlayerWorld.value.z)*miningUniforms.uCamHoriz.value.y;
-  if(front<-.2)return false;
+ if(dx>r+.502||dz>r+.502)return false;
+ if(cy<feetY-d-.502||cy>feetY+h+.502)return false;
+ if(vy0>=Math.floor(feetY+.05)){
+  const front=(cx-miningUniforms.uPlayerWorld.value.x)*miningUniforms.uCamHoriz.value.x+(cz-miningUniforms.uPlayerWorld.value.z)*miningUniforms.uCamHoriz.value.y;
+  if(front<.15)return false;
+  const pc=miningUniforms.uPlayerCenter.value,tc=miningUniforms.uToCam.value;
+  const vx=cx-pc.x,vy=cy-pc.y,vz=cz-pc.z;
+  const t=vx*tc.x+vy*tc.y+vz*tc.z;
+  if(t>.08){
+   const px=vx-tc.x*t,py=vy-tc.y*t,pz=vz-tc.z*t;
+   const tr=Math.max(2.2,miningUniforms.uTransparencyRadius.value);
+   if(px*px+py*py+pz*pz<tr*tr)return false;
+  }
  }
  return true;
 }
 function isCameraSideHiddenJS(hit){
  if(caveOccludeTarget<.5||!hit)return false;
- const pt=hit.point,n=hit.face?hit.face.normal:null;
- const vx0=Math.floor(pt.x-(n?n.x*.05:0));
- const vy0=Math.floor(pt.y-(n?n.y*.05:.05));
- const vz0=Math.floor(pt.z-(n?n.z*.05:0));
+ if(miningUniforms.uTransparencyOpacity.value<=.45)return false;
+ const [vx0,vy0,vz0]=getHitVoxel(hit);
  if(vy0<Math.floor(miningUniforms.uFeetY.value+.05))return false;
  const pc=miningUniforms.uPlayerCenter.value,tc=miningUniforms.uToCam.value;
  const vx=(vx0+.5)-pc.x,vy=(vy0+.5)-pc.y,vz=(vz0+.5)-pc.z;
  const t=vx*tc.x+vy*tc.y+vz*tc.z;
- if(t<=.12)return false;
+ if(t<=.05)return false;
  const px=vx-tc.x*t,py=vy-tc.y*t,pz=vz-tc.z*t;
- return px*px+py*py+pz*pz<1.92*1.92;
+ const tr=Math.max(1,miningUniforms.uTransparencyRadius.value);
+ return px*px+py*py+pz*pz<tr*tr;
+}
+function isRayBlockedTowardCam(ox,oy,oz,tc){
+ for(let s=.2;s<=28;s+=.35){
+  const by=Math.floor(oy+tc.y*s);
+  if(by>MAX)break;
+  if(by<=MIN_Y)continue;
+  if(block(Math.floor(ox+tc.x*s),by,Math.floor(oz+tc.z*s))!==null)return true;
+ }
+ return false;
 }
 function checkCameraSideBlocked(){
  const tc=toCamVec;
- const origins=[[player.x,player.y-.95,player.z],[player.x,player.y-.45,player.z],[player.x,player.y+.08,player.z]];
- for(let oi=0;oi<origins.length;oi++){
-  const ox=origins[oi][0],oy=origins[oi][1],oz=origins[oi][2];
-  const maxDist=oi===1?18:12;
-  for(let s=.3;s<=maxDist;s+=.42){
-   const by=Math.floor(oy+tc.y*s);
-   if(by>MAX)break;
-   if(by<=MIN_Y)continue;
-   if(block(Math.floor(ox+tc.x*s),by,Math.floor(oz+tc.z*s))!==null)return true;
-  }
+ // Horizontal perpendicular vector to camera sightline for left/right body coverage.
+ let rx=-tc.z,rz=tc.x;
+ const rLen=Math.hypot(rx,rz);
+ if(rLen>1e-4){rx/=rLen;rz/=rLen}else{rx=1;rz=0}
+ // Activate whenever ANY part of the player (head, torso, legs, left, right) is blocked by a block between player and camera.
+ const rays=[
+  [player.x,player.y+.16,player.z],
+  [player.x,player.y-.45,player.z],
+  [player.x,player.y-.98,player.z],
+  [player.x-rx*.24,player.y-.45,player.z-rz*.24],
+  [player.x+rx*.24,player.y-.45,player.z+rz*.24]
+ ];
+ for(let i=0;i<rays.length;i++){
+  if(isRayBlockedTowardCam(rays[i][0],rays[i][1],rays[i][2],tc))return true;
  }
  return false;
 }
 function updateCameraOcclusion(){
+ if(!settings.autoBlockTransparency){
+  caveOccludeTarget=0;
+  smoothCaveOcclude=0;
+  cachedOccludeKey='';
+  miningUniforms.uCaveOccludeActive.value=0;
+  return;
+ }
  const oKey=Math.floor(player.x*2)+','+Math.floor(player.y*2)+','+Math.floor(player.z*2)+','+Math.round(cameraYaw*24)+','+Math.round(cameraPitch*24)+':'+worldEditVersion;
  if(oKey!==cachedOccludeKey){
   cachedOccludeKey=oKey;
@@ -1073,7 +1132,7 @@ function refreshTarget(){
  const hits=ray.intersectObjects(rayCandidates,false);
  if(miningMode&&hits.length){
   // Ignore invisible terrain outside the cave slice or hidden whole blocks on the camera side.
-  selected=hits.find(h=>isInsideCaveSlice(h.point)&&!isCameraSideHiddenJS(h))||hits.find(h=>isInsideCaveSlice(h.point))||null;
+  selected=hits.find(h=>isInsideCaveSlice(h)&&!isCameraSideHiddenJS(h))||hits.find(h=>isInsideCaveSlice(h))||null;
  }else if(smoothCaveOcclude>.5&&hits.length){
   selected=hits.find(h=>!isCameraSideHiddenJS(h))||hits[0];
  }else{
@@ -1357,10 +1416,19 @@ let gameStarted=false,gameReady=false,isMiningHeld=false,nextHoldMineAt=0;
 const playButton=document.querySelector('#play'),loadStatus=document.querySelector('#loadStatus');
 playButton.onclick=()=>{if(!gameReady)return;gameStarted=true;document.querySelector('#start').style.display='none';document.body.classList.add('game-active');document.querySelector('#cross').style.left=(innerWidth/2)+'px';document.querySelector('#cross').style.top=(innerHeight/2)+'px';document.querySelector('#cross').style.display='block'};
 const panel=document.querySelector('#settings');
-function toggleSettings(){settingsOpen=!settingsOpen;isMiningHeld=false;panel.classList.toggle('open',settingsOpen);document.querySelector('#cross').style.display=gameStarted&&!settingsOpen?'block':'none'}
+let lastJumpTapAt=0;
+function toggleSettings(){settingsOpen=!settingsOpen;isMiningHeld=false;lastJumpTapAt=0;panel.classList.toggle('open',settingsOpen);document.querySelector('#cross').style.display=gameStarted&&!settingsOpen?'block':'none'}
 function enableFly(){fly=true;vy=0;grounded=false}
 function disableFly(){fly=false;vy=0}
 function toggleFly(){if(fly)disableFly();else enableFly()}
+function handleJumpTap(now){
+ if(lastJumpTapAt&&now-lastJumpTapAt<=320){
+  lastJumpTapAt=0;
+  toggleFly();
+  return;
+ }
+ lastJumpTapAt=now;
+}
 document.addEventListener('keydown',e=>{
  if(e.code==='KeyP'&&!e.repeat){e.preventDefault();toggleSettings();return}
  if(e.code==='KeyM'&&!e.repeat){e.preventDefault();toggleMiningMode();return}
@@ -1375,7 +1443,10 @@ document.addEventListener('keydown',e=>{
   if(e.code==="ArrowDown")cameraTargetPitch=Math.max(.45,cameraTargetPitch-.06*settings.arrowTurn);
   return;
  }
- if(e.code==='Space')e.preventDefault();
+ if(e.code==='Space'){
+  e.preventDefault();
+  if(!e.repeat&&gameStarted&&!settingsOpen)handleJumpTap(performance.now());
+ }
  keys[e.code]=true;
 });
 document.querySelector('#closeSettings').onclick=toggleSettings;
@@ -1438,6 +1509,23 @@ const miningRadiusEl=document.getElementById('miningRadius'),miningRadiusVal=doc
 if(miningRadiusEl){const applyMiningRadius=()=>{settings.miningRadius=Number(miningRadiusEl.value);if(miningRadiusVal)miningRadiusVal.value=settings.miningRadius+' blocks';miningUniforms.uCaveRadius.value=settings.miningRadius};miningRadiusEl.value=String(settings.miningRadius);applyMiningRadius();miningRadiusEl.addEventListener('input',applyMiningRadius)}
 const miningHeightEl=document.getElementById('miningHeight'),miningHeightVal=document.getElementById('miningHeightVal');
 if(miningHeightEl){const applyMiningHeight=()=>{settings.miningHeight=Number(miningHeightEl.value);if(miningHeightVal)miningHeightVal.value=settings.miningHeight+' blocks';miningUniforms.uCaveHeight.value=settings.miningHeight};miningHeightEl.value=String(settings.miningHeight);applyMiningHeight();miningHeightEl.addEventListener('input',applyMiningHeight)}
+const autoTransButtons=[...document.querySelectorAll('[data-auto-transparency]')];
+function applyAutoTransparency(enabled){
+ settings.autoBlockTransparency=Boolean(enabled);
+ autoTransButtons.forEach(btn=>{
+  const active=(btn.dataset.autoTransparency==='on')===settings.autoBlockTransparency;
+  btn.classList.toggle('active',active);
+  btn.setAttribute('aria-pressed',String(active));
+ });
+ cachedOccludeKey='';
+ updateCameraOcclusion();
+}
+autoTransButtons.forEach(btn=>btn.addEventListener('click',()=>applyAutoTransparency(btn.dataset.autoTransparency==='on')));
+applyAutoTransparency(settings.autoBlockTransparency);
+const transOpacityEl=document.getElementById('transparencyOpacity'),transOpacityVal=document.getElementById('transparencyOpacityVal');
+if(transOpacityEl){const applyTransOpacity=()=>{const pct=Math.max(0,Math.min(100,Number(transOpacityEl.value)||0));settings.transparencyOpacity=pct;miningUniforms.uTransparencyOpacity.value=pct/100;if(transOpacityVal)transOpacityVal.value=pct+'%'};transOpacityEl.value=String(settings.transparencyOpacity??100);applyTransOpacity();transOpacityEl.addEventListener('input',applyTransOpacity)}
+const transRadiusEl=document.getElementById('transparencyRadius'),transRadiusVal=document.getElementById('transparencyRadiusVal');
+if(transRadiusEl){const applyTransRadius=()=>{const r=Math.max(1,Math.min(12,Number(transRadiusEl.value)||3));settings.transparencyRadius=r;miningUniforms.uTransparencyRadius.value=r;if(transRadiusVal)transRadiusVal.value=r+' blocks'};transRadiusEl.value=String(settings.transparencyRadius??3);applyTransRadius();transRadiusEl.addEventListener('input',applyTransRadius)}
 const cursorOutlineEl=document.getElementById('cursorOutline'),cursorOutlineVal=document.getElementById('cursorOutlineVal');
 function applyCursorOutlineValue(rawVal){
  const w=Math.max(0,Math.min(10,Math.round((Number(rawVal)||0)*10)/10));
@@ -1544,16 +1632,118 @@ function cachedGroundTopAt(px,pz,maxSupportY){
  }
  return cachedGroundTop;
 }
+const gpPrevButtons=new Map();
+let gpMoveX=0,gpMoveY=0,gpJumpHeld=false,gpDownHeld=false,gpMineHeld=false,gpPlaceHeld=false,nextGpPlaceAt=0;
+function applyRadialDeadzone(x,y,dz=.18){
+ const mag=Math.hypot(x,y);
+ if(mag<dz)return [0,0];
+ const scaled=Math.min(1,(mag-dz)/(1-dz));
+ return [(x/mag)*scaled,(y/mag)*scaled];
+}
+function gpPressed(gp,idx,threshold=.35){
+ const b=gp.buttons&&gp.buttons[idx];
+ if(!b)return false;
+ return b.pressed||(typeof b.value==='number'&&b.value>threshold);
+}
+function gpJustPressed(gp,key,idx,threshold=.35){
+ const now=gpPressed(gp,idx,threshold);
+ const prev=gpPrevButtons.get(key)||false;
+ gpPrevButtons.set(key,now);
+ return now&&!prev;
+}
+function clearGamepadState(){
+ gpMoveX=0;gpMoveY=0;gpJumpHeld=false;gpDownHeld=false;gpMineHeld=false;gpPlaceHeld=false;
+ gpPrevButtons.clear();
+}
+addEventListener('gamepaddisconnected',clearGamepadState);
+addEventListener('blur',clearGamepadState);
+function updateGamepad(dt,now){
+ if(typeof navigator==='undefined'||typeof navigator.getGamepads!=='function')return;
+ let pads;
+ try{pads=navigator.getGamepads()}catch{return}
+ let gp=null;
+ if(pads)for(let i=0;i<pads.length;i++){if(pads[i]&&pads[i].connected){gp=pads[i];break}}
+ if(!gp){gpMoveX=0;gpMoveY=0;gpJumpHeld=false;gpDownHeld=false;gpMineHeld=false;gpPlaceHeld=false;return}
+ const safeDt=Math.min(Math.max(dt,0),.05);
+ const id=gp.index??0;
+ // Start screen: A or Start launches the game once loaded.
+ const btnAJust=gpJustPressed(gp,id+':0',0);
+ const btnBJust=gpJustPressed(gp,id+':1',1);
+ const btnXJust=gpJustPressed(gp,id+':2',2);
+ const btnYJust=gpJustPressed(gp,id+':3',3);
+ const btnL1Just=gpJustPressed(gp,id+':4',4);
+ const btnR1Just=gpJustPressed(gp,id+':5',5);
+ const btnSelectJust=gpJustPressed(gp,id+':8',8);
+ const btnStartJust=gpJustPressed(gp,id+':9',9);
+ const btnR3Just=gpJustPressed(gp,id+':11',11);
+ const l2Now=gpPressed(gp,6,.35),l2Prev=gpPrevButtons.get(id+':6')||false;gpPrevButtons.set(id+':6',l2Now);
+ const r2Now=gpPressed(gp,7,.35),r2Prev=gpPrevButtons.get(id+':7')||false;gpPrevButtons.set(id+':7',r2Now);
+ if(!gameStarted){
+  gpMoveX=0;gpMoveY=0;gpJumpHeld=false;gpDownHeld=false;gpMineHeld=false;gpPlaceHeld=false;
+  if(gameReady&&(btnAJust||btnStartJust))playButton.onclick();
+  return;
+ }
+ // Select / Start toggle settings; B closes settings when open.
+ if(btnSelectJust||btnStartJust||(settingsOpen&&btnBJust)){
+  toggleSettings();
+  gpMoveX=0;gpMoveY=0;gpJumpHeld=false;gpDownHeld=false;gpMineHeld=false;gpPlaceHeld=false;
+  return;
+ }
+ const [lx,ly]=applyRadialDeadzone(gp.axes[0]||0,gp.axes[1]||0,.18);
+ const [rx,ry]=applyRadialDeadzone(gp.axes[2]||0,gp.axes[3]||0,.18);
+ if(settingsOpen){
+  gpMoveX=0;gpMoveY=0;gpJumpHeld=false;gpDownHeld=false;gpMineHeld=false;gpPlaceHeld=false;
+  const scrollDir=(gpPressed(gp,13)?1:0)-(gpPressed(gp,12)?1:0)+ly;
+  if(Math.abs(scrollDir)>.05&&panel)panel.scrollTop+=scrollDir*420*safeDt;
+  return;
+ }
+ // Left joystick -> player movement (camera-relative).
+ gpMoveX=lx;
+ gpMoveY=ly;
+ // Right joystick -> cursor movement (scaled by Cursor sensitivity).
+ if(rx!==0||ry!==0){
+  const sens=Math.max(.2,Math.min(3,Number(settings.cursorSensitivity)||1));
+  const cursorSpeed=520*sens*safeDt;
+  syncCursorFromScreenPos(cursorX+rx*cursorSpeed,cursorY+ry*cursorSpeed);
+ }
+ // R1 or R3 -> recenter cursor.
+ if(btnR1Just||btnR3Just)syncCursorFromScreenPos(innerWidth/2,innerHeight/2);
+ // D-Pad -> camera turn/pitch (matching Arrow keys).
+ const turnScale=Math.max(.25,Number(settings.arrowTurn)||1);
+ if(gpPressed(gp,14))cameraTargetYaw-=1.65*turnScale*safeDt;
+ if(gpPressed(gp,15))cameraTargetYaw+=1.65*turnScale*safeDt;
+ if(gpPressed(gp,12))cameraTargetPitch=Math.min(Math.PI/2,cameraTargetPitch+1.05*turnScale*safeDt);
+ if(gpPressed(gp,13))cameraTargetPitch=Math.max(.45,cameraTargetPitch-1.35*turnScale*safeDt);
+ // A -> Jump / Double-tap A to toggle Fly / Fly up; B -> Fly down; L1 -> Toggle Fly.
+ if(btnAJust)handleJumpTap(now);
+ gpJumpHeld=gpPressed(gp,0);
+ gpDownHeld=gpPressed(gp,1);
+ if(btnL1Just)toggleFly();
+ // X -> Toggle Light (L); Y -> Toggle Mining Mode (M).
+ if(btnXJust)togglePlayerLight();
+ if(btnYJust)toggleMiningMode();
+ // L2 -> Mine block (tap + hold); R2 -> Place block (tap + hold).
+ gpMineHeld=l2Now;
+ if(l2Now&&!l2Prev){edit(false);nextHoldMineAt=now+260}
+ gpPlaceHeld=r2Now;
+ if(r2Now&&!r2Prev){edit(true);nextGpPlaceAt=now+260}
+}
 const forwardVec=new THREE.Vector3(),rightVec=new THREE.Vector3(),moveVec=new THREE.Vector3();
 function updatePlayer(dt){
  const forward=forwardVec.set(-Math.sin(yaw),0,-Math.cos(yaw));
  const right=rightVec.set(Math.cos(yaw),0,-Math.sin(yaw));
  const move=moveVec.set(0,0,0);
  if(keys.KeyW)move.add(forward);if(keys.KeyS)move.sub(forward);if(keys.KeyD)move.add(right);if(keys.KeyA)move.sub(right);
- if(move.lengthSq()){
+ if(gpMoveX!==0||gpMoveY!==0){
+  move.addScaledVector(right,gpMoveX);
+  move.addScaledVector(forward,-gpMoveY);
+ }
+ const moveLen=move.length();
+ if(moveLen>1e-4){
   playerTargetFacingYaw=Math.atan2(move.x,move.z);
-  const stepDist=(fly?settings.speed*2:settings.speed)*dt;
-  move.normalize().multiplyScalar(stepDist);
+  const strength=Math.min(1,moveLen);
+  const stepDist=(fly?settings.speed*2:settings.speed)*strength*dt;
+  move.multiplyScalar(stepDist/moveLen);
  }
  const nx=player.x+move.x,nz=player.z+move.z;
  const prevX=player.x,prevZ=player.z;
@@ -1564,7 +1754,7 @@ function updatePlayer(dt){
  const facingDelta=Math.atan2(Math.sin(playerTargetFacingYaw-playerFacingYaw),Math.cos(playerTargetFacingYaw-playerFacingYaw));
  playerFacingYaw+=facingDelta*(1-Math.exp(-14*Math.min(dt,.05)));
  if(fly){
-  let vertical=(keys.Space?1:0)-((keys.ShiftLeft||keys.ShiftRight)?1:0);
+  let vertical=((keys.Space||gpJumpHeld)?1:0)-((keys.ShiftLeft||keys.ShiftRight||gpDownHeld)?1:0);
   if(vertical!==0){
    const ny=player.y+vertical*settings.speed*2*dt;
    if(!playerCollidesAt(player.x,ny,player.z))player.y=ny;
@@ -1572,7 +1762,7 @@ function updatePlayer(dt){
   vy=0;grounded=false;
   return;
  }
- if(keys.Space&&grounded){vy=8;grounded=false}
+ if((keys.Space||gpJumpHeld)&&grounded){vy=8;grounded=false}
  vy-=22*dt;
  const prevFeet=player.y-PLAYER_BOTTOM;
  const ny=player.y+vy*dt,ground=cachedGroundTopAt(player.x,player.z,prevFeet+.08)+PLAYER_BOTTOM;
@@ -1581,7 +1771,7 @@ function updatePlayer(dt){
  else if(vy>0){vy=0;grounded=false}
  else {player.y=ny;grounded=false}
 }
-let last=performance.now(),lastRenderedFrame=0,fpsStart=last,fpsFrames=0,fps=0,lastStatsUpdate=0;function frame(now){const frameInterval=settings.maxFps>0?1000/settings.maxFps:0;if(frameInterval&&lastRenderedFrame&&now-lastRenderedFrame+0.25<frameInterval){requestAnimationFrame(frame);return}let dt=Math.min((now-last)/1000,.05);last=now;lastRenderedFrame=now;if(gameStarted){updatePlayer(dt);if(isMiningHeld&&!settingsOpen&&now>=nextHoldMineAt){edit(false);nextHoldMineAt=now+170}}else playerMoveSpeed=0;updateBreakParticles(dt);if(playerModel)playerModel.update(dt,playerMoveSpeed,grounded,fly);smoothArrowCamera(dt);updateCamera();updateCameraOcclusion(dt);updateLightingSystem(dt,now/1000);updateChunks(now);processChunkQueue();if(!gameReady){
+let last=performance.now(),lastRenderedFrame=0,fpsStart=last,fpsFrames=0,fps=0,lastStatsUpdate=0;function frame(now){const frameInterval=settings.maxFps>0?1000/settings.maxFps:0;if(frameInterval&&lastRenderedFrame&&now-lastRenderedFrame+0.25<frameInterval){requestAnimationFrame(frame);return}let dt=Math.min((now-last)/1000,.05);last=now;lastRenderedFrame=now;updateGamepad(dt,now);if(gameStarted){if(!settingsOpen)updatePlayer(dt);else playerMoveSpeed=0;if((isMiningHeld||gpMineHeld)&&!settingsOpen&&now>=nextHoldMineAt){edit(false);nextHoldMineAt=now+170}if(gpPlaceHeld&&!settingsOpen&&now>=nextGpPlaceAt){edit(true);nextGpPlaceAt=now+200}}else playerMoveSpeed=0;updateBreakParticles(dt);if(playerModel)playerModel.update(dt,playerMoveSpeed,grounded,fly);smoothArrowCamera(dt);updateCamera();updateCameraOcclusion(dt);updateLightingSystem(dt,now/1000);updateChunks(now);processChunkQueue();if(!gameReady){
  // Load a small 5x5 player core first; visible terrain streams in while playing.
  const total=25;
  let ready=0;
